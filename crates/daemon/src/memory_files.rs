@@ -95,7 +95,7 @@ mod tests {
 
     impl MemoryFixture for tempfile::TempDir {
         fn memory_files(&self) -> MemoryFiles {
-            MemoryFiles::from_current(self.path().join("belief.memory"))
+            MemoryFiles::from_current(self.path().join("belief.matrix"))
         }
     }
 
@@ -105,7 +105,7 @@ mod tests {
         let files = directory.memory_files();
         std::fs::write(&files.legacy, b"memory").unwrap();
         let selected = files.select().unwrap();
-        assert_eq!(selected, directory.path().join("belief.memory"));
+        assert_eq!(selected, directory.path().join("belief.matrix"));
         assert_eq!(std::fs::read(selected).unwrap(), b"memory");
         assert!(!directory.path().join("belief.sema").exists());
     }
@@ -146,7 +146,7 @@ mod tests {
     fn fresh_memory_selects_the_current_path_without_creating_it() {
         let directory = tempfile::tempdir().unwrap();
         let selected = directory.memory_files().select().unwrap();
-        assert_eq!(selected, directory.path().join("belief.memory"));
+        assert_eq!(selected, directory.path().join("belief.matrix"));
         assert!(!selected.exists());
     }
 }

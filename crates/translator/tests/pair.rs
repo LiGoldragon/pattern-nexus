@@ -279,7 +279,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
             std::fs::remove_file(path).unwrap();
         }
     }
-    assert!(tree.state().join("belief.memory").exists(), "the Nexus keeps belief.memory in the place");
+    assert!(tree.state().join("belief.matrix").exists(), "the Nexus keeps belief.matrix in the place");
 
     let restarted = tree.launch();
     assert_eq!(

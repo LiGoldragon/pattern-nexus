@@ -3,9 +3,8 @@
 //! Place.
 
 use belief_nexus_daemon::bootstrap::{BootstrapRefusal, Owning, Validating};
-use belief_nexus_wire::BeliefNexus;
 use nexus_exchange::{
-    Admission, FrameCapacityBytes, FrameDeadlineMilliseconds, MemoryPlacing, RetryDelayMilliseconds,
+    Admission, FrameCapacityBytes, FrameDeadlineMilliseconds, RetryDelayMilliseconds,
 };
 use nexus_serving::{InstanceId, NexusBootstrap};
 use signal::{ByteViewable, Restorable, Signal, Signalizable};
@@ -41,12 +40,8 @@ fn bootstrap() -> NexusBootstrap {
 }
 
 #[test]
-fn a_coherent_bootstrap_is_accepted_and_names_one_memory_path() {
+fn a_coherent_bootstrap_is_accepted() {
     assert_eq!(bootstrap().validated(USER), Ok(()));
-    assert_eq!(
-        bootstrap().place.memory_path::<BeliefNexus>(),
-        std::path::Path::new("/home/u/.local/state/nexus/belief/belief.memory")
-    );
 }
 
 #[test]

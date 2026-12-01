@@ -1,5 +1,11 @@
 # Upgrades
 
+## Belief's Matrix filename
+
+New Belief stores use `belief.matrix` in the Place's state directory. This is
+a Belief-only naming change: socket names, shared transport, and image encoding
+are unchanged. Existing `belief.memory` files are not migrated by this change.
+
 ## 1.0.0 to 1.1.0 — AllowedNexusPeers leaves the settings; meta-signal-belief-nexus 1.1.0
 
 Every member moves to 1.1.0 together, on meta-signal-belief-nexus 1.1.0 at

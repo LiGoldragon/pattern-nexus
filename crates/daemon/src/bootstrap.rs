@@ -2,9 +2,8 @@
 //! names the Place, the admission and the paired translator; the Belief
 //! Nexus checks it before it has any effect.
 //!
-//! The sockets and the memory file are no part of it: they are named after
-//! the Nexus in the Place (`nexus_exchange::SocketPaths` and
-//! `nexus_exchange::MemoryPlacing`). The owner of the Nexus's state is the
+//! The socket paths and Belief's Matrix file are named outside the bootstrap.
+//! The owner of the Nexus's state is the
 //! login it runs as, which the paired translator must run as too.
 
 use nexus_serving::NexusBootstrap;

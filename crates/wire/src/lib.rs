@@ -23,7 +23,7 @@ pub mod public_call;
 
 pub use nexus_exchange::ValidAdmission;
 
-use nexus_exchange::{ComponentName, ComponentTitle, MemoryNaming, Named, SocketNaming};
+use nexus_exchange::{ComponentName, ComponentTitle, Named, SocketNaming};
 
 /// The Belief Nexus, which its sockets and its memory file are named after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub fn socket_names() -> nexus_exchange::SocketNames {
     BeliefNexus::name().socket_names()
 }
 
-/// The Nexus's memory file in its place's state directory: `belief.memory`.
+/// The Belief Nexus's Matrix file in its place's state directory: `belief.matrix`.
 pub fn memory_file() -> nexus_exchange::MemoryFile {
-    BeliefNexus::name().memory_file()
+    nexus_exchange::MemoryFile(format!("{}.matrix", BeliefNexus::name().0))
 }

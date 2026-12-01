@@ -42,7 +42,7 @@ the text budget. Each CLI takes its datom alone: its place is the one
 `$XDG_CONFIG_HOME/nexus/belief.datom` (`~/.config/nexus/belief.datom`) names,
 `{ <place-name> }`, resolved under `$XDG_RUNTIME_DIR/nexus/`. Socket names are
 `belief.sock`, `belief-meta.sock`, `belief-translator.sock`, and
-`belief-meta-translator.sock`; Memory is `belief.memory` under State.
+`belief-meta-translator.sock`; The Matrix file is `belief.matrix` under State.
 
 Text calls are owned by `Owner.Login(UserId)`, so separate CLI processes of the
 same login share repositories and workspaces. An authenticated direct signal

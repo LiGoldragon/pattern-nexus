@@ -1,5 +1,5 @@
 //! Startup of the Nexus from the bootstrap every Nexus starts with: the bootstrap is validated
-//! before any effect, and the memory file, `belief.memory` in the Place's state directory, is
+//! before any effect, and the memory file, `belief.matrix` in the Place's state directory, is
 //! selected at the prepared Place under its exclusion before a socket is bound or the store is
 //! opened.
 
@@ -72,7 +72,7 @@ fn bootstrap(place: translator::Place) -> NexusBootstrap {
 }
 
 /// The memory file every Belief Nexus keeps, and the legacy name it is renamed from.
-const MEMORY: &str = "belief.memory";
+const MEMORY: &str = "belief.matrix";
 const LEGACY_MEMORY: &str = "belief.sema";
 
 fn standard(tree: &Tree) -> NexusBootstrap {

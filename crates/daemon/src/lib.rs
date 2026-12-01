@@ -2407,15 +2407,12 @@ impl PreparesMemory for NexusBootstrap {
     fn prepared_memory(&self, effective_user: i64) -> Result<PathBuf, BootstrapError> {
         use bootstrap::Validating;
         use memory_files::{MemoryFileSelecting, MemoryFilesFromCurrent};
-        use nexus_exchange::MemoryPlacing;
         use translator::placement::{Held, ScopedPreparation};
         self.validated(effective_user).map_err(BootstrapError::Refused)?;
         validate_bootstrap(self)?;
-        let expected = self.place.memory_path::<belief_nexus_wire::BeliefNexus>();
         self.place
             .with_prepared_place(|prepared| {
                 let current = prepared.state().join(belief_nexus_wire::memory_file().0);
-                debug_assert_eq!(current, expected);
                 memory_files::MemoryFiles::from_current(current).select()
             })
             .map_err(|held| match held {
