@@ -37,9 +37,9 @@ mod tests {
     use signal_belief_nexus as public;
 
     #[test]
-    fn the_deployment_names_twenty_settings_each_once() {
+    fn the_deployment_names_nineteen_settings_each_once() {
         let sets = deployment_sets(include_str!("../deployment.datom")).expect("the deployment reads");
-        assert_eq!(sets.len(), 20, "{sets:?}");
+        assert_eq!(sets.len(), 19, "{sets:?}");
         assert_eq!(sets[0], meta::Set::RepositoryPolling(meta::Timeout(100)));
         assert!(sets.contains(&meta::Set::PlacementDefault(meta::PlacementDefault {
             kind: public::Kind::Vision,

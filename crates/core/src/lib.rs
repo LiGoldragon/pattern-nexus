@@ -5,6 +5,7 @@
 //! immutable workspace images; it never reads a checkout or edits a workspace.
 
 use emission_belief_nexus as emission;
+use emission_belief_nexus::module_text::{ModuleText, Placed};
 use meta_signal_belief_nexus as meta;
 use sha2::{Digest, Sha256};
 use signal_belief_nexus as wire;
@@ -613,6 +614,7 @@ fn emission_image(
         PublicationPlanError::NonTextModule(wire::ModuleName {
             kind: wire::Kind::Spirit,
             subject: wire::Subject("bundle".into()),
+            version: wire::Version(0),
         })
     })?;
     let mut skill_file_vector = Vec::with_capacity(image.skills.len());
@@ -621,9 +623,10 @@ fn emission_image(
             .map_err(|_| PublicationPlanError::NonTextModule(skill.name.clone()))?;
         skill_file_vector.push(emission::SkillFile {
             relative_path: wire::RelativePath(format!(
-                "{}-{}/SKILL.md",
+                "{}-{}-{}/SKILL.md",
                 kind_name(&skill.name.kind),
-                skill.name.subject.0
+                skill.name.subject.0,
+                skill.name.version.0
             )),
             content: emission::Content(content),
         });
@@ -740,7 +743,7 @@ fn valid_subject(subject: &str) -> bool {
 }
 
 fn expected_module_path(name: &wire::ModuleName) -> String {
-    format!("{}/{}.md", kind_name(&name.kind), name.subject.0)
+    format!("{}/{}/{}.md", kind_name(&name.kind), name.subject.0, name.version.0)
 }
 
 fn kind_name(kind: &wire::Kind) -> &'static str {
@@ -792,12 +795,21 @@ fn build_image(resolved: &[Option<(&wire::Repository, &IndexedModule)>], default
     prompt_modules.sort_by_key(|module| module_key(&module.name));
     skills.sort_by_key(|skill| module_key(&skill.name));
 
+    // Each module stands under its name and its description, its front
+    // matter left out, a blank line between one module and the next.
     let mut model_instructions = Vec::new();
     for module in prompt_modules {
-        if !model_instructions.is_empty() && !model_instructions.ends_with(b"\n") {
+        if !model_instructions.is_empty() {
+            if !model_instructions.ends_with(b"\n") {
+                model_instructions.push(b'\n');
+            }
             model_instructions.push(b'\n');
         }
-        model_instructions.extend_from_slice(&module.bytes);
+        match std::str::from_utf8(&module.bytes) {
+            Ok(text) => model_instructions
+                .extend_from_slice(ModuleText::read(text).placed(&module.name).as_bytes()),
+            Err(_) => model_instructions.extend_from_slice(&module.bytes),
+        }
         if !model_instructions.ends_with(b"\n") {
             model_instructions.push(b'\n');
         }
@@ -826,6 +838,7 @@ fn generation_id(workspace: &wire::Workspace, image: &WorkspaceImage) -> wire::G
     for skill in &image.skills {
         hash_bytes(&mut digest, kind_name(&skill.name.kind).as_bytes());
         hash_bytes(&mut digest, skill.name.subject.0.as_bytes());
+        hash_bytes(&mut digest, &skill.name.version.0.to_le_bytes());
         hash_bytes(&mut digest, &skill.bytes);
     }
     wire::GenerationId(format!("sha256:{:x}", digest.finalize()))
@@ -854,7 +867,7 @@ fn module_key(name: &wire::ModuleName) -> String {
         wire::Kind::Knowledge => 3,
         wire::Kind::Role => 4,
     };
-    format!("{rank}:{}", name.subject.0)
+    format!("{rank}:{}:{:020}", name.subject.0, name.version.0)
 }
 
 fn repository_key(repository: &wire::Repository) -> String {
@@ -893,6 +906,7 @@ mod tests {
         wire::ModuleName {
             kind,
             subject: wire::Subject(subject.into()),
+            version: wire::Version(0),
         }
     }
 
@@ -970,17 +984,20 @@ mod tests {
     }
 
     #[test]
-    fn module_path_is_exactly_kind_subject_md_and_snapshot_replacement_is_atomic() {
+    fn module_path_is_exactly_kind_subject_version_md_and_snapshot_replacement_is_atomic() {
         let good = name(wire::Kind::Vision, "nexus");
         let mut core = BeliefCore::new();
         core.observe(snapshot("/r", "one", vec![(good.clone(), b"old")]))
             .unwrap();
 
+        assert_eq!(expected_module_path(&good), "vision/nexus/0.md");
         for bad in [
-            "vision/nexus.md/extra",
-            "../vision/nexus.md",
-            "vision/deep/nexus.md",
-            "intent/nexus.md",
+            "vision/nexus.md",
+            "vision/nexus/0.md/extra",
+            "../vision/nexus/0.md",
+            "vision/deep/nexus/0.md",
+            "vision/nexus/1.md",
+            "intent/nexus/0.md",
         ] {
             let mut invalid = snapshot("/r", "two", vec![(good.clone(), b"new")]);
             invalid.modules[0].relative_path = wire::RelativePath(bad.into());
@@ -1023,7 +1040,10 @@ mod tests {
         let plan = core
             .prepare_furnish(request("/w", vec![vision.clone(), spirit, intent]))
             .unwrap();
-        assert_eq!(plan.image.model_instructions, b"spirit\nintent\n");
+        assert_eq!(
+            plan.image.model_instructions,
+            b"# { Spirit core 0 }\n\nspirit\n\n# { Intent design 0 }\n\nintent\n"
+        );
         assert_eq!(
             plan.image.skills,
             vec![SkillAsset {

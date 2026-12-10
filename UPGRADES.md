@@ -1,5 +1,42 @@
 # Upgrades
 
+## 1.1.0 to 1.2.0 — the belief repositories are read; the store's names change; signal-belief-nexus 0.6.0 and meta-signal-belief-nexus 1.2.0
+
+Every member moves to 1.2.0 together, on signal-belief-nexus 0.6.0 (f313c09)
+and meta-signal-belief-nexus 1.2.0 (aa37d30).
+
+**A module is `kind/subject/version.md`.** A module name holds its
+version, the file's own name, a decimal integer written as it reads back;
+a two-part `kind/subject.md` is no module. Front matter names a placement
+in the belief repositories' spelling: `system` for the system prompt,
+`on-demand` for a skill. A skill is written to `kind-subject-version/SKILL.md`.
+
+**A bundled module stands under its name.** Each system-prompt module is
+written as `# { Kind subject version }`, then its description as `## …`, then
+its body without its front matter, its own headings pushed down to level
+three or deeper, as vision:curriculum:0 inserts a module in a prompt; a blank
+line parts one module from the next.
+
+**Resolve answers over every registered repository** for an admitted caller,
+as Furnish does; it no longer refuses when another owner registered one.
+
+**A peer is admitted or removed one at a time**: `Set.Peer` and
+`Set.RemovePeer` in place of the `OrdinaryPeers` list, which readiness no
+longer awaits; the deployment drops `OrdinaryPeers.[]`, so its settings are
+nineteen and a place's first Configure is answered at revision 22.
+
+**A source's move is pushed.** After the workspaces a moved main touched are
+furnished again, each owner of the source or of such a workspace is sent
+`Changed.SourceChange`: the source, the modules changed, and its workspaces
+furnished again. `Memory*` wire names are `Matrix*`.
+
+**The binaries are named as every Nexus's are**: the Nexus `belief-nexus`
+(was `belief-nexus-daemon`), the ordinary client `belief` (was
+`belief-nexus`) and the meta client `belief-meta` (was `belief-nexus-meta`).
+
+The archived store holds module names, so a 1.1.0 `belief.matrix` is not
+carried to 1.2.0; none was deployed.
+
 ## Belief's Matrix filename
 
 New Belief stores use `belief.matrix` in the Place's state directory. This is

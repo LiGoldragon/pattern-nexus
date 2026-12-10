@@ -367,6 +367,8 @@ impl nexus_exchange::LaneFailing for EmissionAnswer {
     }
 }
 
+pub mod module_text;
+use module_text::FrontMatter;
 use signal::{ByteViewable as _, Restorable as _, Signal, Signalizable as _};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -638,30 +640,23 @@ fn placement_from_frontmatter(
     module_name: &signal_belief_nexus::ModuleName,
     relative_path: &signal_belief_nexus::RelativePath,
 ) -> Result<Option<signal_belief_nexus::Placement>, InvalidModule> {
-    let mut lines = content.lines();
-    if lines.next() != Some("---") { return Ok(None); }
-    let Some(frontmatter_length) = lines.clone().position(|line| line == "---") else {
-        return Ok(None);
-    };
-    let frontmatter = lines.take(frontmatter_length);
-    let mut found = None;
-    for line in frontmatter {
-        let Some((key, raw)) = line.split_once(':') else { continue };
-        if key.trim() != "placement" { continue; }
-        if found.is_some() {
-            return Err(InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement: InvalidPlacement::Duplicate });
-        }
-        let value = raw.trim();
-        let placement = match value {
-            "system-prompt" => signal_belief_nexus::Placement::SystemPrompt,
-            "skills" => signal_belief_nexus::Placement::Skills,
-            "" => return Err(InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement: InvalidPlacement::NonScalar }),
-            value if matches!(value.as_bytes().first(), Some(b'[' | b'{' | b'|' | b'>')) => return Err(InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement: InvalidPlacement::NonScalar }),
-            value => return Err(InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement: InvalidPlacement::Unknown(value.into()) }),
-        };
-        found = Some(placement);
+    let invalid = |invalid_placement| InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement };
+    let text = module_text::ModuleText::read(content);
+    let values = text.values("placement");
+    if values.len() > 1 {
+        return Err(invalid(InvalidPlacement::Duplicate));
     }
-    Ok(found)
+    // The belief repositories' spelling: the system prompt, or loaded on demand.
+    values
+        .first()
+        .map(|value| match *value {
+            "system" => Ok(signal_belief_nexus::Placement::SystemPrompt),
+            "on-demand" => Ok(signal_belief_nexus::Placement::Skills),
+            "" => Err(invalid(InvalidPlacement::NonScalar)),
+            value if matches!(value.as_bytes().first(), Some(b'[' | b'{' | b'|' | b'>')) => Err(invalid(InvalidPlacement::NonScalar)),
+            value => Err(invalid(InvalidPlacement::Unknown(value.into()))),
+        })
+        .transpose()
 }
 
 impl Publication {
@@ -1064,9 +1059,17 @@ fn module_name_from_path(path: &str) -> Option<signal_belief_nexus::ModuleName> 
         "role" => signal_belief_nexus::Kind::Role,
         _ => return None,
     };
-    let file = parts.next()?;
-    if parts.next().is_some() || !file.ends_with(".md") || file.len() == 3 { return None; }
-    Some(signal_belief_nexus::ModuleName { kind, subject: signal_belief_nexus::Subject(file[..file.len() - 3].into()) })
+    // kind/subject/version.md: the version is the file's own name, a decimal
+    // integer written as it is read back.
+    let subject = parts.next()?;
+    let version = parts.next()?.strip_suffix(".md")?;
+    if subject.is_empty() || parts.next().is_some() { return None; }
+    let number = version.parse::<i64>().ok().filter(|number| *number >= 0 && number.to_string() == version)?;
+    Some(signal_belief_nexus::ModuleName {
+        kind,
+        subject: signal_belief_nexus::Subject(subject.into()),
+        version: signal_belief_nexus::Version(number),
+    })
 }
 
 fn is_git_object_id(value: &str) -> bool {
@@ -1168,16 +1171,17 @@ mod tests {
 
     #[test]
     fn frontmatter_placement_is_exact_typed_and_optional() {
-        let name = signal_belief_nexus::ModuleName { kind: signal_belief_nexus::Kind::Vision, subject: signal_belief_nexus::Subject("nexus".into()) };
-        let path = signal_belief_nexus::RelativePath("vision/nexus.md".into());
+        let name = signal_belief_nexus::ModuleName { kind: signal_belief_nexus::Kind::Vision, subject: signal_belief_nexus::Subject("nexus".into()), version: signal_belief_nexus::Version(0) };
+        let path = signal_belief_nexus::RelativePath("vision/nexus/0.md".into());
         assert_eq!(placement_from_frontmatter("body", &name, &path).unwrap(), None);
-        assert_eq!(placement_from_frontmatter("---\nbody\nplacement: skills", &name, &path).unwrap(), None);
-        assert_eq!(placement_from_frontmatter("---\nplacement: system-prompt\n---\nbody", &name, &path).unwrap(), Some(signal_belief_nexus::Placement::SystemPrompt));
-        assert_eq!(placement_from_frontmatter("---\nplacement: skills\n---\nbody", &name, &path).unwrap(), Some(signal_belief_nexus::Placement::Skills));
-        assert_eq!(placement_from_frontmatter("---\n---\nplacement: skills", &name, &path).unwrap(), None);
+        assert_eq!(placement_from_frontmatter("---\nbody\nplacement: on-demand", &name, &path).unwrap(), None);
+        assert_eq!(placement_from_frontmatter("---\nplacement: system\n---\nbody", &name, &path).unwrap(), Some(signal_belief_nexus::Placement::SystemPrompt));
+        assert_eq!(placement_from_frontmatter("---\nplacement: on-demand\n---\nbody", &name, &path).unwrap(), Some(signal_belief_nexus::Placement::Skills));
+        assert!(matches!(placement_from_frontmatter("---\nplacement: system-prompt\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Unknown(_)));
+        assert_eq!(placement_from_frontmatter("---\n---\nplacement: on-demand", &name, &path).unwrap(), None);
         assert!(matches!(placement_from_frontmatter("---\nplacement: elsewhere\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Unknown(_)));
-        assert!(matches!(placement_from_frontmatter("---\nplacement: [skills]\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::NonScalar));
-        assert!(matches!(placement_from_frontmatter("---\nplacement: skills\nplacement: system-prompt\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Duplicate));
+        assert!(matches!(placement_from_frontmatter("---\nplacement: [on-demand]\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::NonScalar));
+        assert!(matches!(placement_from_frontmatter("---\nplacement: on-demand\nplacement: system\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Duplicate));
     }
     use signal::{ByteViewable, Restorable, Signal, Signalizable};
     use signal_belief_nexus::{
@@ -1221,7 +1225,7 @@ mod tests {
                 repository: Repository(RepositoryPath("/source".into())),
                 source_revision: SourceRevision(format!("revision-{intended}")),
             }]),
-            found_modules: FoundModules(vec![ModuleName { kind: Kind::Vision, subject: Subject("nexus".into()) }]),
+            found_modules: FoundModules(vec![ModuleName { kind: Kind::Vision, subject: Subject("nexus".into()), version: signal_belief_nexus::Version(0) }]),
             missing_modules: MissingModules(vec![],),
             retention_policy: meta_signal_belief_nexus::RetentionPolicy::KeepAll,
         }
@@ -1291,7 +1295,7 @@ mod tests {
             workspace_image: WorkspaceImage { harness: signal_belief_nexus::Harness::Codex, layout: layout(), content: Content("instructions".into()), skill_file_vector: vec![] },
             repository_states: RepositoryStates(vec![]),
             found_modules: FoundModules(vec![]),
-            missing_modules: MissingModules(vec![ModuleName { kind: Kind::Vision, subject: Subject("missing".into()) }]),
+            missing_modules: MissingModules(vec![ModuleName { kind: Kind::Vision, subject: Subject("missing".into()), version: signal_belief_nexus::Version(0) }]),
             retention_policy: meta_signal_belief_nexus::RetentionPolicy::KeepAll,
         };
         let query = Input::Publish(publication);
@@ -1497,13 +1501,16 @@ mod tests {
         run_git(repository.path(), &["init", "-b", "main"]);
         run_git(repository.path(), &["config", "user.email", "belief@example.test"]);
         run_git(repository.path(), &["config", "user.name", "Belief Test"]);
-        fs::create_dir(repository.path().join("vision")).unwrap();
+        fs::create_dir_all(repository.path().join("vision/nexus")).unwrap();
+        fs::create_dir_all(repository.path().join("vision/old")).unwrap();
         fs::create_dir(repository.path().join("nested")).unwrap();
-        fs::write(repository.path().join("vision/nexus.md"), "committed\n").unwrap();
+        fs::write(repository.path().join("vision/nexus/0.md"), "committed\n").unwrap();
+        fs::write(repository.path().join("vision/old.md"), "a two-part path is no module\n").unwrap();
+        fs::write(repository.path().join("vision/old/01.md"), "a version not written as it is read\n").unwrap();
         fs::write(repository.path().join("nested/ignored.md"), "ignored\n").unwrap();
         run_git(repository.path(), &["add", "."]);
         run_git(repository.path(), &["commit", "-m", "fixture"]);
-        fs::write(repository.path().join("vision/nexus.md"), "working tree\n").unwrap();
+        fs::write(repository.path().join("vision/nexus/0.md"), "working tree\n").unwrap();
 
         let emission = FileEmission::new(PathBuf::from("git")).unwrap();
         let response = emission.execute(Input::Snapshot(Repository(RepositoryPath(repository.path().to_string_lossy().into_owned()))));
@@ -1511,7 +1518,8 @@ mod tests {
         assert!(is_git_object_id(&snapshot.source_revision.0));
         assert_eq!(snapshot.module_source_vector.len(), 1);
         assert_eq!(snapshot.module_source_vector[0].content.0, "committed\n");
-        assert_eq!(snapshot.module_source_vector[0].relative_path.0, "vision/nexus.md");
+        assert_eq!(snapshot.module_source_vector[0].relative_path.0, "vision/nexus/0.md");
+        assert_eq!(snapshot.module_source_vector[0].module_name.version, signal_belief_nexus::Version(0));
     }
 
     #[test]

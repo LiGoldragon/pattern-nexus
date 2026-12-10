@@ -133,7 +133,7 @@ rec {
       };
       "belief-nexus-core" = rec {
         crateName = "belief-nexus-core";
-        version = "1.1.0";
+        version = "1.2.0";
         edition = "2021";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/core; };
         libName = "belief_nexus_core";
@@ -167,12 +167,12 @@ rec {
       };
       "belief-nexus-daemon" = rec {
         crateName = "belief-nexus-daemon";
-        version = "1.1.0";
+        version = "1.2.0";
         edition = "2021";
         crateBin = [
           {
-            name = "belief-nexus-daemon";
-            path = "src/bin/belief-nexus-daemon.rs";
+            name = "belief-nexus";
+            path = "src/bin/belief-nexus.rs";
             requiredFeatures = [ ];
           }
         ];
@@ -264,17 +264,17 @@ rec {
       };
       "belief-nexus-translator" = rec {
         crateName = "belief-nexus-translator";
-        version = "1.1.0";
+        version = "1.2.0";
         edition = "2021";
         crateBin = [
           {
-            name = "belief-nexus";
-            path = "src/bin/belief-nexus.rs";
+            name = "belief";
+            path = "src/bin/belief.rs";
             requiredFeatures = [ ];
           }
           {
-            name = "belief-nexus-meta";
-            path = "src/bin/belief-nexus-meta.rs";
+            name = "belief-meta";
+            path = "src/bin/belief-meta.rs";
             requiredFeatures = [ ];
           }
           {
@@ -380,7 +380,7 @@ rec {
       };
       "belief-nexus-wire" = rec {
         crateName = "belief-nexus-wire";
-        version = "1.1.0";
+        version = "1.2.0";
         edition = "2021";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/wire; };
         libName = "belief_nexus_wire";
@@ -772,7 +772,7 @@ rec {
       };
       "emission-belief-nexus" = rec {
         crateName = "emission-belief-nexus";
-        version = "1.1.0";
+        version = "1.2.0";
         edition = "2021";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/emission; };
         libName = "emission_belief_nexus";
@@ -1589,13 +1589,13 @@ rec {
       };
       "meta-signal-belief-nexus" = rec {
         crateName = "meta-signal-belief-nexus";
-        version = "1.1.0";
+        version = "1.2.0";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-belief-nexus";
-          rev = "d983bc02f0c631807eeb62eb8c496deccff7f258";
-          sha256 = "0lwnh35fhnr3rl1c1i0limj9wrgi2pajjxqw4py6cm8y0ri1wxa6";
+          rev = "aa37d30b158924142c7078f1018e71d10e51e642";
+          sha256 = "1r4kakvlcw2jnlk8yqardb2yar2ckadzkmcxdl7w5s87m83s2nng";
         };
         libName = "meta_signal_belief_nexus";
         dependencies = [
@@ -2598,13 +2598,13 @@ rec {
       };
       "signal-belief-nexus" = rec {
         crateName = "signal-belief-nexus";
-        version = "1.0.0";
+        version = "0.6.0";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-belief-nexus";
-          rev = "c8542d3ac380130190f3d2592b9c1c2f342e3ffa";
-          sha256 = "1z9ikhh62hq75pybj57dhc5pwsz9vqdmjy7c82plnk30wi88wvk7";
+          rev = "f313c09a105fa254a2f2faec1c1e0ce446d2353d";
+          sha256 = "1jc4nd8lr3bjfbc7rk24b21ixviidrmx8hmdhg009yppiczwnaws";
         };
         libName = "signal_belief_nexus";
         dependencies = [

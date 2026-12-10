@@ -158,7 +158,7 @@ fn bootstrap(place: translator::Place) -> NexusBootstrap {
 }
 
 fn spawn_nexus(bootstrap: &NexusBootstrap) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_belief-nexus-daemon"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_belief-nexus"))
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -208,7 +208,6 @@ fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
     vec![
         meta::Set::RepositoryPolling(meta::Timeout(20)),
         meta::Set::SubscriberCapacity(2),
-        meta::Set::OrdinaryPeers(wire::PeerList(ordinary_peers)),
         meta::Set::MetaPeers(wire::PeerList(vec![identity])),
         meta::Set::HarnessLayout(meta::HarnessLayout {
             harness: wire::Harness::Codex,
@@ -240,13 +239,21 @@ fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
         meta::Set::TranslatorTransportTimeout(meta::Timeout(1_000)),
         meta::Set::GitExecutable(wire::ExecutablePath("git".into())),
     ]
+    .into_iter()
+    .enumerate()
+    .flat_map(|(at, set)| {
+        // The ordinary peers are admitted third, where their list once stood.
+        let peers = if at == 2 { ordinary_peers.clone() } else { Vec::new() };
+        peers.into_iter().map(meta::Set::Peer).chain(std::iter::once(set))
+    })
+    .collect()
 }
 
 fn repository_fixture(repository: &Path) {
-    std::fs::create_dir_all(repository.join("spirit")).unwrap();
-    std::fs::create_dir_all(repository.join("knowledge")).unwrap();
-    std::fs::write(repository.join("spirit/core.md"), "The exact Claude bundle witness is CLAUDE_BUNDLE_WITNESS.\n").unwrap();
-    std::fs::write(repository.join("knowledge/witness.md"), "---\nname: knowledge-witness\ndescription: Use for the Belief Nexus Claude proof.\n---\nState the exact skill witness CLAUDE_SKILL_WITNESS.\n").unwrap();
+    std::fs::create_dir_all(repository.join("spirit/core")).unwrap();
+    std::fs::create_dir_all(repository.join("knowledge/witness")).unwrap();
+    std::fs::write(repository.join("spirit/core/0.md"), "The exact Claude bundle witness is CLAUDE_BUNDLE_WITNESS.\n").unwrap();
+    std::fs::write(repository.join("knowledge/witness/0.md"), "---\nname: knowledge-witness\ndescription: Use for the Belief Nexus Claude proof.\n---\nState the exact skill witness CLAUDE_SKILL_WITNESS.\n").unwrap();
     for args in [["init", "-b", "main"].as_slice(), ["config", "user.email", "belief@example.test"].as_slice(), ["config", "user.name", "Belief Test"].as_slice(), ["add", "."].as_slice(), ["commit", "-m", "fixture"].as_slice()] {
         assert!(Command::new("git").arg("-C").arg(repository).args(args).status().unwrap().success());
     }
@@ -258,7 +265,7 @@ fn furnish_request(workspace: &Path, harness: wire::Harness, names: &[(wire::Kin
         harness,
         module_name_vector: names
             .iter()
-            .map(|(kind, subject)| wire::ModuleName { kind: kind.clone(), subject: wire::Subject((*subject).into()) })
+            .map(|(kind, subject)| wire::ModuleName { kind: kind.clone(), subject: wire::Subject((*subject).into()), version: wire::Version(0) })
             .collect(),
     })
 }
@@ -488,7 +495,7 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
     }
     let mut restarted = spawn_nexus(&bootstrap);
     wait_for(&paths.public);
-    let resolved = public(&paths.public, own_caller(), wire::Input::Resolve(vec![wire::ModuleName { kind: wire::Kind::Spirit, subject: wire::Subject("core".into()) }]));
+    let resolved = public(&paths.public, own_caller(), wire::Input::Resolve(vec![wire::ModuleName { kind: wire::Kind::Spirit, subject: wire::Subject("core".into()), version: wire::Version(0) }]));
     let wire::Output::Resolved(resolution) = resolved else { panic!("the restarted Nexus did not resolve: {resolved:?}") };
     assert_eq!(resolution.found.0.len(), 1, "the registered repository survived the restart");
     restarted.kill().unwrap();

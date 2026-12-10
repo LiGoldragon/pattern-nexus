@@ -108,7 +108,7 @@ fn setting_name(set: &meta::Set) -> meta::SettingName {
     match set {
         meta::Set::RepositoryPolling(_) => meta::SettingName::RepositoryPolling,
         meta::Set::SubscriberCapacity(_) => meta::SettingName::SubscriberCapacity,
-        meta::Set::OrdinaryPeers(_) => meta::SettingName::OrdinaryPeers,
+        meta::Set::Peer(_) | meta::Set::RemovePeer(_) => meta::SettingName::OrdinaryPeers,
         meta::Set::MetaPeers(_) => meta::SettingName::MetaPeers,
         meta::Set::HarnessLayout(_) => meta::SettingName::HarnessLayouts,
         meta::Set::PlacementDefault(_) => meta::SettingName::PlacementDefaults,
@@ -214,25 +214,25 @@ fn file_refusal(workspace: wire::Workspace) -> wire::Refusal {
     })
 }
 
-fn memory_failure(operation: wire::MemoryOperation, error: MemoryError) -> wire::MemoryFailure {
-    wire::MemoryFailure {
-        memory_operation: operation,
-        memory_evidence: match error {
-            MemoryError::Unavailable => wire::MemoryEvidence::Unavailable,
-            MemoryError::Corrupt => wire::MemoryEvidence::Corrupt,
+fn matrix_failure(operation: wire::MatrixOperation, error: MemoryError) -> wire::MatrixFailure {
+    wire::MatrixFailure {
+        matrix_operation: operation,
+        matrix_evidence: match error {
+            MemoryError::Unavailable => wire::MatrixEvidence::Unavailable,
+            MemoryError::Corrupt => wire::MatrixEvidence::Corrupt,
         },
     }
 }
 
-fn memory_refusal(operation: wire::MemoryOperation) -> wire::Refusal {
-    wire::Refusal::Memory(memory_failure(operation, MemoryError::Unavailable))
+fn matrix_refusal(operation: wire::MatrixOperation) -> wire::Refusal {
+    wire::Refusal::Matrix(matrix_failure(operation, MemoryError::Unavailable))
 }
 
 fn refusal_kind(refusal: &wire::Refusal) -> wire::RefusalKind {
     match refusal {
         wire::Refusal::Source(_) => wire::RefusalKind::Source,
         wire::Refusal::File(_) => wire::RefusalKind::File,
-        wire::Refusal::Memory(_) => wire::RefusalKind::Memory,
+        wire::Refusal::Matrix(_) => wire::RefusalKind::Matrix,
         wire::Refusal::NotAuthorized(_) => wire::RefusalKind::NotAuthorized,
         wire::Refusal::SubscriberCapacityReached(_) => {
             wire::RefusalKind::SubscriberCapacityReached
@@ -397,7 +397,7 @@ mod tests {
                 revision: meta::ConfigurationRevision(4),
                 repository_polling: Some(meta::Timeout(100)),
                 subscriber_capacity: Some(1),
-                ordinary_peers: Some(wire::PeerList(vec![peer.clone()])),
+                ordinary_peers: wire::PeerList(vec![peer.clone()]),
                 meta_peers: Some(wire::PeerList(vec![peer.clone()])),
                 layouts: vec![meta::HarnessLayout { harness: wire::Harness::Codex, layout: layout() }],
                 placements: vec![
@@ -432,6 +432,7 @@ mod tests {
         wire::ModuleName {
             kind: wire::Kind::Vision,
             subject: wire::Subject("nexus".into()),
+            version: wire::Version(0),
         }
     }
 
@@ -457,7 +458,7 @@ mod tests {
             source_revision: wire::SourceRevision(revision.into()),
             module_source_vector: vec![emission::ModuleSource {
                 module_name: module(),
-                relative_path: wire::RelativePath("vision/nexus.md".into()),
+                relative_path: wire::RelativePath("vision/nexus/0.md".into()),
                 placement_option: None,
                 content: emission::Content(content.into()),
             }],
@@ -472,8 +473,9 @@ mod tests {
                 module_name: wire::ModuleName {
                     kind: wire::Kind::Knowledge,
                     subject: wire::Subject("unrelated".into()),
+                    version: wire::Version(0),
                 },
-                relative_path: wire::RelativePath("knowledge/unrelated.md".into()),
+                relative_path: wire::RelativePath("knowledge/unrelated/0.md".into()),
                 placement_option: None,
                 content: emission::Content(content.into()),
             }],
@@ -486,7 +488,7 @@ mod tests {
             source_revision: wire::SourceRevision(revision.into()),
             module_source_vector: vec![emission::ModuleSource {
                 module_name: module(),
-                relative_path: wire::RelativePath("vision/nexus.md".into()),
+                relative_path: wire::RelativePath("vision/nexus/0.md".into()),
                 placement_option: None,
                 content: emission::Content(content.into()),
             }],
@@ -603,10 +605,10 @@ mod tests {
     }
 
     #[test]
-    fn configured_direct_peers_are_isolated_by_peer_id() {
+    fn an_admitted_peer_resolves_over_a_repository_another_owner_registered() {
         let mut image = ready_memory();
         let peer_two = translator::PeerBinding { peer_id: translator::PeerId("other".into()), peer_identity: translator::PeerIdentity { user_id: translator::UserId(1000), process_id: translator::ProcessId(55) } };
-        image.configuration.ordinary_peers.as_mut().unwrap().0.push(peer_two);
+        image.configuration.ordinary_peers.0.push(peer_two);
         let effects = FakeEffects {
             replies: [
                 emission::Output::Snapshotted(snapshot("one", "one")),
@@ -620,7 +622,7 @@ mod tests {
         assert!(matches!(registered, wire::Output::Registered(_)));
         let second_caller = translator::Caller { user_id: translator::UserId(1000), process_id: translator::ProcessId(55) };
         let response = daemon.handle_as(PublicCall { caller: second_caller, query: wire::Input::Resolve(vec![module()]) }, wire::Owner::Peer(translator::PeerId("other".into())));
-        assert!(matches!(response, wire::Output::Refused(wire::Refusal::NotAuthorized(_))));
+        assert!(matches!(response, wire::Output::Resolved(_)));
     }
 
     #[test]
@@ -948,8 +950,8 @@ mod tests {
 
         assert!(matches!(
             daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) }),
-            wire::Output::Refused(wire::Refusal::Memory(wire::MemoryFailure {
-                memory_operation: wire::MemoryOperation::Recording,
+            wire::Output::Refused(wire::Refusal::Matrix(wire::MatrixFailure {
+                matrix_operation: wire::MatrixOperation::Recording,
                 ..
             }))
         ));
@@ -984,7 +986,7 @@ mod tests {
         });
         assert!(matches!(
             response,
-            wire::Output::MemoryAfterPublication(_)
+            wire::Output::MatrixAfterPublication(_)
         ));
         assert!(daemon.memory.workspaces[0].pending.is_some());
         assert!(daemon.store.image.as_ref().unwrap().workspaces[0]
@@ -1217,7 +1219,7 @@ mod tests {
         assert!(failed.memory.workspaces[0].pending.is_none());
         assert!(failed.events.iter().any(|event| matches!(
             event.frame,
-            Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure { refusal_kind: wire::RefusalKind::Memory, .. }))
+            Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure { refusal_kind: wire::RefusalKind::Matrix, .. }))
         )));
         assert!(failed.effects.calls.iter().all(|query| !matches!(query, emission::Input::Publish(_))));
 
@@ -1315,8 +1317,8 @@ mod tests {
         let refused = daemon.subscribe(owner.clone()).unwrap_err();
         assert!(matches!(
             refused,
-            wire::Refusal::Memory(wire::MemoryFailure {
-                memory_operation: wire::MemoryOperation::Recording,
+            wire::Refusal::Matrix(wire::MatrixFailure {
+                matrix_operation: wire::MatrixOperation::Recording,
                 ..
             })
         ));
@@ -1353,8 +1355,8 @@ mod tests {
         let refused = daemon.subscribe(owner).unwrap_err();
         assert!(matches!(
             refused,
-            wire::Refusal::Memory(wire::MemoryFailure {
-                memory_operation: wire::MemoryOperation::Recording,
+            wire::Refusal::Matrix(wire::MatrixFailure {
+                matrix_operation: wire::MatrixOperation::Recording,
                 ..
             })
         ));
@@ -1382,8 +1384,8 @@ mod tests {
 
         assert!(matches!(
             refused,
-            wire::Refusal::Memory(wire::MemoryFailure {
-                memory_operation: wire::MemoryOperation::Recording,
+            wire::Refusal::Matrix(wire::MatrixFailure {
+                matrix_operation: wire::MatrixOperation::Recording,
                 ..
             })
         ));
@@ -1412,8 +1414,8 @@ mod tests {
         let refused = daemon.subscribe(owner.clone()).unwrap_err();
         assert!(matches!(
             refused,
-            wire::Refusal::Memory(wire::MemoryFailure {
-                memory_operation: wire::MemoryOperation::Recording,
+            wire::Refusal::Matrix(wire::MatrixFailure {
+                matrix_operation: wire::MatrixOperation::Recording,
                 ..
             })
         ));
@@ -1462,8 +1464,14 @@ mod tests {
             .replies
             .push_back(emission::Output::Snapshotted(snapshot("two", "two")));
         let events = daemon.poll_once();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         assert!(matches!(&events[0].frame, Frame::Changed(wire::Furnishing::Furnished(_))));
+        let Frame::Changed(wire::Furnishing::Changed(change)) = &events[1].frame else {
+            panic!("a source's move is announced after its furnishing: {:?}", events[1].frame);
+        };
+        assert_eq!(change.repository, repository());
+        assert_eq!(change.changed_modules.0, vec![module()]);
+        assert_eq!(change.refurnished_workspaces.0, vec![workspace()]);
         assert_eq!(
             daemon.memory.repositories[0].snapshot.source_revision,
             wire::SourceRevision("two".into())
@@ -1607,7 +1615,7 @@ mod tests {
     fn subscriptions_project_initial_and_future_events_to_workspace_owner() {
         let mut image = ready_memory();
         image.configuration.subscriber_capacity = Some(3);
-        image.configuration.ordinary_peers.as_mut().unwrap().0.push(translator::PeerBinding {
+        image.configuration.ordinary_peers.0.push(translator::PeerBinding {
             peer_id: translator::PeerId("other".into()),
             peer_identity: translator::PeerIdentity {
                 user_id: translator::UserId(1000),
@@ -1714,7 +1722,7 @@ mod tests {
     #[test]
     fn cleanup_refusal_is_published_only_for_the_attempted_workspace_and_operation() {
         let mut image = ready_memory();
-        image.configuration.ordinary_peers.as_mut().unwrap().0.push(translator::PeerBinding {
+        image.configuration.ordinary_peers.0.push(translator::PeerBinding {
             peer_id: translator::PeerId("other".into()),
             peer_identity: translator::PeerIdentity {
                 user_id: translator::UserId(1000),
@@ -1849,7 +1857,11 @@ mod tests {
         daemon.poll_once();
         let events = daemon.drain(subscription.id).unwrap();
         assert!(!events.is_empty());
-        assert!(events.iter().all(|event| matches!(event.frame, Frame::Changed(wire::Furnishing::RefurnishFailed(_)))));
+        assert!(events.iter().all(|event| match &event.frame {
+            Frame::Changed(wire::Furnishing::RefurnishFailed(_)) => true,
+            Frame::Changed(wire::Furnishing::Changed(change)) => change.refurnished_workspaces.0.is_empty(),
+            _ => false,
+        }));
         assert!(daemon.memory.workspaces[0].pending.is_some());
         assert!(daemon.memory.workspaces[0].successful.is_some());
         let reconnect = daemon.subscribe(wire::Owner::Login(caller().user_id)).unwrap_err();
@@ -2249,7 +2261,7 @@ mod tests {
             wire::SourceEvidence::RevisionUnavailable,
             wire::SourceEvidence::InvalidModule(wire::InvalidModule {
                 module_name: module_name.clone(),
-                relative_path: wire::RelativePath("vision/nexus.md".into()),
+                relative_path: wire::RelativePath("vision/nexus/0.md".into()),
                 invalid_placement: wire::InvalidPlacement::Unknown("secret-placement".into()),
             }),
             wire::SourceEvidence::Ambiguous(wire::Ambiguous_Data {
@@ -2280,7 +2292,7 @@ mod tests {
                 }),
                 wire::RefusalKind::File,
             ),
-            (memory_refusal(wire::MemoryOperation::Recovering), wire::RefusalKind::Memory),
+            (matrix_refusal(wire::MatrixOperation::Recovering), wire::RefusalKind::Matrix),
             (wire::Refusal::NotAuthorized(caller), wire::RefusalKind::NotAuthorized),
             (wire::Refusal::SubscriberCapacityReached(4), wire::RefusalKind::SubscriberCapacityReached),
             (wire::Refusal::NotReady, wire::RefusalKind::NotReady),
@@ -2302,7 +2314,7 @@ mod tests {
             ..Default::default()
         };
         let mut image = ready_memory();
-        image.configuration.ordinary_peers.as_mut().unwrap().0.push(translator::PeerBinding {
+        image.configuration.ordinary_peers.0.push(translator::PeerBinding {
             peer_id: translator::PeerId("other".into()),
             peer_identity: translator::PeerIdentity {
                 user_id: translator::UserId(1000),
@@ -2498,7 +2510,7 @@ pub struct Configuration {
     pub revision: meta::ConfigurationRevision,
     pub repository_polling: Option<meta::Timeout>,
     pub subscriber_capacity: Option<i64>,
-    pub ordinary_peers: Option<wire::PeerList>,
+    pub ordinary_peers: wire::PeerList,
     pub meta_peers: Option<wire::PeerList>,
     pub layouts: Vec<meta::HarnessLayout>,
     pub placements: Vec<meta::PlacementDefault>,
@@ -2514,7 +2526,7 @@ impl Configuration {
             revision: meta::ConfigurationRevision(0),
             repository_polling: None,
             subscriber_capacity: None,
-            ordinary_peers: None,
+            ordinary_peers: wire::PeerList(Vec::new()),
             meta_peers: None,
             layouts: Vec::new(),
             placements: Vec::new(),
@@ -2532,9 +2544,6 @@ impl Configuration {
         }
         if self.subscriber_capacity.is_none() {
             missing.push(meta::SettingName::SubscriberCapacity);
-        }
-        if self.ordinary_peers.is_none() {
-            missing.push(meta::SettingName::OrdinaryPeers);
         }
         if self.meta_peers.is_none() {
             missing.push(meta::SettingName::MetaPeers);
@@ -2760,21 +2769,13 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
         match call.query {
             wire::Input::Register(repository) => self.register(owner, call.caller, repository),
-            wire::Input::Resolve(names) => {
-                if self
-                    .memory
-                    .repositories
-                    .iter()
-                    .any(|repository| !same_owner(&repository.owner, &owner))
-                {
-                    wire::Output::Refused(wire::Refusal::NotAuthorized(call.caller))
-                } else {
-                    self.core
-                        .resolve(&names)
-                        .map(wire::Output::Resolved)
-                        .unwrap_or_else(|error| wire::Output::Refused(resolve_refusal(error)))
-                }
-            }
+            // An admitted caller resolves over every registered repository,
+            // as it furnishes over them.
+            wire::Input::Resolve(names) => self
+                .core
+                .resolve(&names)
+                .map(wire::Output::Resolved)
+                .unwrap_or_else(|error| wire::Output::Refused(resolve_refusal(error))),
             wire::Input::Furnish(request) => self.furnish(owner, call.caller, request),
             wire::Input::Subscribe => self
                 .subscribe(owner)
@@ -2855,8 +2856,13 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             meta::Set::SubscriberCapacity(value) => {
                 self.memory.configuration.subscriber_capacity = Some(*value)
             }
-            meta::Set::OrdinaryPeers(value) => {
-                self.memory.configuration.ordinary_peers = Some(value.clone())
+            meta::Set::Peer(binding) => {
+                let peers = &mut self.memory.configuration.ordinary_peers.0;
+                peers.retain(|current| current.peer_id != binding.peer_id);
+                peers.push(binding.clone());
+            }
+            meta::Set::RemovePeer(peer_id) => {
+                self.memory.configuration.ordinary_peers.0.retain(|current| &current.peer_id != peer_id);
             }
             meta::Set::MetaPeers(value) => {
                 self.memory.configuration.meta_peers = Some(value.clone())
@@ -3029,7 +3035,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         };
         let change = match self.install_repository(owner, first.clone()) {
             Ok(change) => change,
-            Err(()) => return wire::Output::Refused(memory_refusal(wire::MemoryOperation::Recording)),
+            Err(()) => return wire::Output::Refused(matrix_refusal(wire::MatrixOperation::Recording)),
         };
         self.refurnish_changed_workspaces(change);
         // Immediate next observation closes the register/watch handoff window.
@@ -3153,8 +3159,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             if let Ok(core) = rebuild_core(&self.memory) {
                 self.core = core;
             }
-            return wire::Output::Refused(memory_refusal(
-                wire::MemoryOperation::BeginningPublication,
+            return wire::Output::Refused(matrix_refusal(
+                wire::MatrixOperation::BeginningPublication,
             ));
         }
         self.publish(publication)
@@ -3194,19 +3200,19 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                     if let Ok(core) = rebuild_core(&self.memory) {
                         self.core = core;
                     }
-                    let failure = wire::MemoryAfterPublication {
+                    let failure = wire::MatrixAfterPublication {
                         workspace: state.workspace,
                         generation_id: state.publication_identity.generation_id,
                         publication_revision: state.publication_identity.publication_revision,
-                        memory_failure: memory_failure(
-                            wire::MemoryOperation::CompletingPublication,
+                        matrix_failure: matrix_failure(
+                            wire::MatrixOperation::CompletingPublication,
                             error,
                         ),
                     };
                     if let Some(owner) = owner {
-                        self.event(owner, Frame::Changed(wire::Furnishing::MemoryAfterPublication(failure.clone())));
+                        self.event(owner, Frame::Changed(wire::Furnishing::MatrixAfterPublication(failure.clone())));
                     }
-                    return wire::Output::MemoryAfterPublication(failure);
+                    return wire::Output::MatrixAfterPublication(failure);
                 }
                 if let Some(owner) = owner {
                     self.event(owner, Frame::Changed(wire::Furnishing::Furnished(furnished.clone())));
@@ -3378,17 +3384,17 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                             if let Ok(core) = rebuild_core(&self.memory) {
                                 self.core = core;
                             }
-                            let failure = wire::MemoryAfterPublication {
+                            let failure = wire::MatrixAfterPublication {
                                 workspace: workspace.clone(),
                                 generation_id: furnished.generation_id,
                                 publication_revision: furnished.publication_revision,
-                                memory_failure: memory_failure(
-                                    wire::MemoryOperation::CompletingPublication,
+                                matrix_failure: matrix_failure(
+                                    wire::MatrixOperation::CompletingPublication,
                                     MemoryError::Unavailable,
                                 ),
                             };
-                            self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::MemoryAfterPublication(failure.clone())));
-                            return Some(wire::Output::MemoryAfterPublication(failure));
+                            self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::MatrixAfterPublication(failure.clone())));
+                            return Some(wire::Output::MatrixAfterPublication(failure));
                         }
                         self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::Furnished(furnished.clone())));
                         self.clean_after_success(&furnished);
@@ -3433,17 +3439,60 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             }
             return;
         }
-        self.refurnish_changed_workspaces(change);
+        let changed_modules = wire::ChangedModules(change.changed.clone());
+        let refurnished = self.refurnish_changed_workspaces(change);
+        if !changed_modules.0.is_empty() {
+            self.announce_source_change(repository, changed_modules, refurnished);
+        }
     }
 
-    fn refurnish_changed_workspaces(&mut self, change: SnapshotChange) {
+    /// A source's main moved: each owner the source or a workspace furnished
+    /// again belongs to is told what changed, and which of its workspaces
+    /// were furnished again.
+    fn announce_source_change(
+        &mut self,
+        repository: wire::Repository,
+        changed_modules: wire::ChangedModules,
+        refurnished: Vec<(wire::Owner, wire::Workspace)>,
+    ) {
+        let mut owners: Vec<wire::Owner> = self
+            .memory
+            .repositories
+            .iter()
+            .filter(|stored| stored.snapshot.repository == repository)
+            .map(|stored| stored.owner.clone())
+            .collect();
+        for (owner, _) in &refurnished {
+            if !owners.iter().any(|known| same_owner(known, owner)) {
+                owners.push(owner.clone());
+            }
+        }
+        for owner in owners {
+            let workspaces = refurnished
+                .iter()
+                .filter(|(refurnished_owner, _)| same_owner(refurnished_owner, &owner))
+                .map(|(_, workspace)| workspace.clone())
+                .collect();
+            let change = wire::SourceChange {
+                repository: repository.clone(),
+                changed_modules: changed_modules.clone(),
+                refurnished_workspaces: wire::RefurnishedWorkspaces(workspaces),
+            };
+            self.event(owner, Frame::Changed(wire::Furnishing::Changed(change)));
+        }
+    }
+
+    /// Furnishes again each workspace a change touched, and answers those
+    /// furnished, with their owners.
+    fn refurnish_changed_workspaces(&mut self, change: SnapshotChange) -> Vec<(wire::Owner, wire::Workspace)> {
+        let mut refurnished = Vec::new();
         for workspace in change.retry_workspaces {
             let Some(stored) = self.workspace(&workspace).cloned() else {
                 continue;
             };
             let owner = stored.owner.clone();
             match self.furnish(owner.clone(), translator::Caller { user_id: translator::UserId(0), process_id: translator::ProcessId(0) }, stored.request) {
-                wire::Output::Furnished(_) => {}
+                wire::Output::Furnished(_) => refurnished.push((owner, workspace)),
                 wire::Output::Refused(refusal) => {
                     self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
                         workspace,
@@ -3453,6 +3502,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 _ => {}
             }
         }
+        refurnished
     }
 
     pub fn subscribe(&mut self, owner: wire::Owner) -> Result<Subscription, wire::Refusal> {
@@ -3462,11 +3512,11 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
         let id = self.next_subscriber;
         let Some(next_subscriber) = id.checked_add(1) else {
-            return Err(memory_refusal(wire::MemoryOperation::Recording));
+            return Err(matrix_refusal(wire::MatrixOperation::Recording));
         };
         let opened = Frame::Opened(wire::Workspaces(self.state(&owner)));
         let Some(initial) = self.next_event(owner.clone(), opened) else {
-            return Err(memory_refusal(wire::MemoryOperation::Recording));
+            return Err(matrix_refusal(wire::MatrixOperation::Recording));
         };
         self.next_subscriber = next_subscriber;
         self.subscribers.insert(
@@ -3480,7 +3530,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             self.subscribers.remove(&id);
             self.memory.next_event_sequence = initial.sequence;
             self.next_subscriber = id;
-            return Err(memory_refusal(wire::MemoryOperation::Recording));
+            return Err(matrix_refusal(wire::MatrixOperation::Recording));
         }
         Ok(Subscription { id, initial })
     }
@@ -3601,7 +3651,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     }
 
     pub fn direct_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
-        self.memory.configuration.ordinary_peers.as_ref().and_then(|peers| peer_owner(peers, caller))
+        peer_owner(&self.memory.configuration.ordinary_peers, caller)
     }
 
     pub fn login_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
@@ -3612,7 +3662,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     fn owner_allowed(&self, owner: &wire::Owner) -> bool {
         match owner {
             wire::Owner::Login(_) => owner == &self.memory.owner,
-            wire::Owner::Peer(peer_id) => self.memory.configuration.ordinary_peers.as_ref().is_some_and(|peers| peers.0.iter().any(|peer| &peer.peer_id == peer_id)),
+            wire::Owner::Peer(peer_id) => self.memory.configuration.ordinary_peers.0.iter().any(|peer| &peer.peer_id == peer_id),
         }
     }
 

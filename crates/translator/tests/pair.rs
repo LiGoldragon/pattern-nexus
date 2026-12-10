@@ -2,9 +2,9 @@
 //! starts the built Nexus and the built translator with its deployment, and the CLIs take their
 //! datom alone, their place read from `nexus/belief.datom` under the configuration home.
 //!
-//! The same Inputs are answered with the same Outputs: the deployment's twenty settings and the
+//! The same Inputs are answered with the same Outputs: the deployment's nineteen settings and the
 //! paired Nexus's two sockets are applied first, so the first Configure of the place is answered
-//! at revision 23, Ready. A one-answer exchange prints its answer and ends; a Subscribe prints its
+//! at revision 22, Ready. A one-answer exchange prints its answer and ends; a Subscribe prints its
 //! Opened frame and then each Changed frame; a refused Subscribe prints its refusal and ends.
 //! The state survives a restart of the pair, whose deployment the Nexus already holds.
 
@@ -22,7 +22,7 @@ const PLACE: &str = "pairtest";
 fn nexus_daemon() -> PathBuf {
     let path = PathBuf::from(
         std::env::var_os("BELIEF_NEXUS_DAEMON")
-            .expect("BELIEF_NEXUS_DAEMON names the built belief-nexus-daemon executable"),
+            .expect("BELIEF_NEXUS_DAEMON names the built belief-nexus executable"),
     );
     assert!(path.exists(), "BELIEF_NEXUS_DAEMON names an existing executable: {}", path.display());
     path
@@ -126,13 +126,13 @@ impl Tree {
     }
 
     fn meta(&self, datom: &str) -> meta::Output {
-        let mut answers = self.answers(env!("CARGO_BIN_EXE_belief-nexus-meta"), datom);
+        let mut answers = self.answers(env!("CARGO_BIN_EXE_belief-meta"), datom);
         assert_eq!(answers.len(), 1, "one meta answer: {answers:?}");
         answers.remove(0)
     }
 
     fn public(&self, datom: &str) -> Vec<public::Output> {
-        self.answers(env!("CARGO_BIN_EXE_belief-nexus"), datom)
+        self.answers(env!("CARGO_BIN_EXE_belief"), datom)
     }
 }
 
@@ -176,8 +176,8 @@ fn configured(set: meta::Set, revision: i64) -> meta::Output {
 }
 
 fn repository_fixture(repository: &Path) {
-    std::fs::create_dir_all(repository.join("spirit")).unwrap();
-    std::fs::write(repository.join("spirit/core.md"), "The bundle witness is PAIR_WITNESS.\n").unwrap();
+    std::fs::create_dir_all(repository.join("spirit/core")).unwrap();
+    std::fs::write(repository.join("spirit/core/0.md"), "The bundle witness is PAIR_WITNESS.\n").unwrap();
     for args in [
         ["init", "-b", "main"].as_slice(),
         ["config", "user.email", "belief@example.test"].as_slice(),
@@ -191,7 +191,7 @@ fn repository_fixture(repository: &Path) {
 
 fn furnish(workspace: &Path) -> String {
     std::fs::create_dir_all(workspace).unwrap();
-    format!("Furnish.{{ «{}» Codex [ {{ Spirit core }} ] }}", workspace.display())
+    format!("Furnish.{{ «{}» Codex [ {{ Spirit core 0 }} ] }}", workspace.display())
 }
 
 #[test]
@@ -201,8 +201,8 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     assert_eq!(
         tree.meta("Configure.{ None RepositoryPolling.211 }"),
-        configured(meta::Set::RepositoryPolling(meta::Timeout(211)), 23),
-        "the deployment's twenty settings and the paired Nexus's two sockets come first"
+        configured(meta::Set::RepositoryPolling(meta::Timeout(211)), 22),
+        "the deployment's nineteen settings and the paired Nexus's two sockets come first"
     );
     assert_eq!(
         tree.public("Resolve.[]"),
@@ -213,18 +213,18 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
         "a one-answer exchange prints its answer and ends"
     );
     let uid = nix::unistd::getuid().as_raw();
-    let peer = format!("Configure.{{ None OrdinaryPeers.[ {{ flow {{ {uid} {} }} }} ] }}", std::process::id());
+    let peer = format!("Configure.{{ None Peer.{{ flow {{ {uid} {} }} }} }}", std::process::id());
     assert_eq!(
         tree.meta(&peer),
         configured(
-            meta::Set::OrdinaryPeers(public::PeerList(vec![shared_translator::PeerBinding {
+            meta::Set::Peer(shared_translator::PeerBinding {
                 peer_id: shared_translator::PeerId("flow".into()),
                 peer_identity: shared_translator::PeerIdentity {
                     user_id: shared_translator::UserId(i64::from(uid)),
                     process_id: shared_translator::ProcessId(i64::from(std::process::id())),
                 },
-            }])),
-            24,
+            }),
+            23,
         )
     );
 
@@ -237,7 +237,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
     assert!(matches!(furnished.as_slice(), [public::Output::Furnished(_)]), "{furnished:?}");
 
     let mut subscriber = tree
-        .cli(env!("CARGO_BIN_EXE_belief-nexus"))
+        .cli(env!("CARGO_BIN_EXE_belief"))
         .arg("Subscribe")
         .stdout(Stdio::piped())
         .spawn()
@@ -263,7 +263,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     assert_eq!(
         tree.meta("Configure.{ None SubscriberCapacity.1 }"),
-        configured(meta::Set::SubscriberCapacity(1), 25)
+        configured(meta::Set::SubscriberCapacity(1), 24)
     );
     assert_eq!(
         tree.public("Subscribe"),
@@ -284,10 +284,10 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
     let restarted = tree.launch();
     assert_eq!(
         tree.meta("Configure.{ None RepositoryPolling.212 }"),
-        configured(meta::Set::RepositoryPolling(meta::Timeout(212)), 26),
+        configured(meta::Set::RepositoryPolling(meta::Timeout(212)), 25),
         "a restarted pair applies none of a deployment the Nexus already holds"
     );
-    let resolved = tree.public("Resolve.[ { Spirit core } ]");
+    let resolved = tree.public("Resolve.[ { Spirit core 0 } ]");
     let [public::Output::Resolved(resolution)] = resolved.as_slice() else {
         panic!("the restarted pair resolves: {resolved:?}")
     };
@@ -299,7 +299,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 fn a_cli_with_no_configuration_sends_nothing_and_names_the_file() {
     let tree = Tree::new();
     std::fs::remove_file(tree.path().join("config/nexus/belief.datom")).unwrap();
-    let output = tree.cli(env!("CARGO_BIN_EXE_belief-nexus")).arg("Resolve.[]").output().unwrap();
+    let output = tree.cli(env!("CARGO_BIN_EXE_belief")).arg("Resolve.[]").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     let refusal = String::from_utf8_lossy(&output.stderr);
     assert!(refusal.starts_with("Missing."), "{refusal}");

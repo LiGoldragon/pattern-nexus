@@ -22,11 +22,11 @@ state="$base/state"
 repository="$base/repository"
 codex_workspace="$base/codex"
 claude_workspace="$base/claude"
-mkdir -p "$runtime" "$state" "$repository"/{spirit,knowledge,vision} "$codex_workspace" "$claude_workspace"
+mkdir -p "$runtime" "$state" "$repository"/{spirit/core,knowledge/witness,vision/override} "$codex_workspace" "$claude_workspace"
 
-printf '%s\n' BUNDLE_DEFAULT_TOKEN > "$repository/spirit/core.md"
-printf '%s\n' '---' 'name: knowledge-witness' 'description: Returns the exact skill witness.' '---' '' 'When invoked, answer exactly SKILL_DEFAULT_TOKEN.' > "$repository/knowledge/witness.md"
-printf '%s\n' '---' 'placement: system-prompt' '---' BUNDLE_OVERRIDE_TOKEN > "$repository/vision/override.md"
+printf '%s\n' BUNDLE_DEFAULT_TOKEN > "$repository/spirit/core/0.md"
+printf '%s\n' '---' 'name: knowledge-witness' 'description: Returns the exact skill witness.' '---' '' 'When invoked, answer exactly SKILL_DEFAULT_TOKEN.' > "$repository/knowledge/witness/0.md"
+printf '%s\n' '---' 'placement: system' '---' BUNDLE_OVERRIDE_TOKEN > "$repository/vision/override/0.md"
 git -C "$repository" init -b main >/dev/null
 git -C "$repository" config user.email proof@belief.invalid
 git -C "$repository" config user.name proof
@@ -43,16 +43,16 @@ for _ in $(seq 1 200); do
   sleep 0.05
 done
 
-meta="$("$pkg/bin/belief-nexus-meta" 'Configure.{ None RepositoryPolling.200 }')"
+meta="$("$pkg/bin/belief-meta" 'Configure.{ None RepositoryPolling.200 }')"
 [[ "$meta" == Configured.*Ready* ]]
-registered="$("$pkg/bin/belief-nexus" "Register.«$repository»")"
+registered="$("$pkg/bin/belief" "Register.«$repository»")"
 [[ "$registered" == Registered.* ]]
-modules='[ { Spirit core } { Knowledge witness } { Vision override } ]'
-codex_furnished="$("$pkg/bin/belief-nexus" "Furnish.{ «$codex_workspace» Codex $modules }")"
-claude_furnished="$("$pkg/bin/belief-nexus" "Furnish.{ «$claude_workspace» Claude $modules }")"
+modules='[ { Spirit core 0 } { Knowledge witness 0 } { Vision override 0 } ]'
+codex_furnished="$("$pkg/bin/belief" "Furnish.{ «$codex_workspace» Codex $modules }")"
+claude_furnished="$("$pkg/bin/belief" "Furnish.{ «$claude_workspace» Claude $modules }")"
 for result in "$codex_furnished" "$claude_furnished"; do
   [[ "$result" == Furnished.* ]]
-  [[ "$result" == *'{ Spirit core }'* && "$result" == *'{ Knowledge witness }'* && "$result" == *'{ Vision override }'* ]]
+  [[ "$result" == *'{ Spirit core 0 }'* && "$result" == *'{ Knowledge witness 0 }'* && "$result" == *'{ Vision override 0 }'* ]]
   [[ "$result" == *'[] }' ]]
 done
 

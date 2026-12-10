@@ -86,7 +86,7 @@ fn image_bytes(path: &Path) -> Vec<u8> {
             revision: meta::ConfigurationRevision(0),
             repository_polling: None,
             subscriber_capacity: None,
-            ordinary_peers: None,
+            ordinary_peers: wire::PeerList(Vec::new()),
             meta_peers: None,
             layouts: Vec::new(),
             placements: Vec::new(),
@@ -335,7 +335,7 @@ fn an_invalid_bootstrap_has_no_effect_through_the_library_either() {
 // The real daemon process.
 
 fn spawn() -> Child {
-    Command::new(env!("CARGO_BIN_EXE_belief-nexus-daemon"))
+    Command::new(env!("CARGO_BIN_EXE_belief-nexus"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

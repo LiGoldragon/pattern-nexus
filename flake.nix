@@ -40,9 +40,9 @@
           };
           daemon = member "belief-nexus-daemon";
           translatorBuild = member "belief-nexus-translator";
-          nexus = pkgs.runCommand "belief-nexus-daemon" { } ''
+          nexus = pkgs.runCommand "belief-nexus" { } ''
             mkdir -p "$out/bin"
-            cp ${daemon}/bin/belief-nexus-daemon "$out/bin/belief-nexus-daemon"
+            cp ${daemon}/bin/belief-nexus "$out/bin/belief-nexus"
           '';
           translator = pkgs.runCommand "belief-translator" { } ''
             mkdir -p "$out/bin"
@@ -67,19 +67,19 @@
           pair = pkgs.writeShellScriptBin "belief-pair" ''
             if [[ $# -ne 1 ]]; then echo "usage: belief-pair '<Place>'" >&2; exit 64; fi
             exec ${internal}/libexec/belief-pair "$1" \
-              ${nexus}/bin/belief-nexus-daemon \
+              ${nexus}/bin/belief-nexus \
               ${deployedTranslator} \
               70000 8388608 25 100000 64
           '';
           # Each CLI takes its datom alone; its place is the one
           # nexus/belief.datom names under the configuration home.
-          cli = pkgs.runCommand "belief-nexus-cli" { } ''
+          cli = pkgs.runCommand "belief-cli" { } ''
             mkdir -p "$out/bin"
-            cp ${translatorBuild}/bin/belief-nexus "$out/bin/belief-nexus"
+            cp ${translatorBuild}/bin/belief "$out/bin/belief"
           '';
-          meta-cli = pkgs.runCommand "belief-nexus-meta-cli" { } ''
+          meta-cli = pkgs.runCommand "belief-meta-cli" { } ''
             mkdir -p "$out/bin"
-            cp ${translatorBuild}/bin/belief-nexus-meta "$out/bin/belief-nexus-meta"
+            cp ${translatorBuild}/bin/belief-meta "$out/bin/belief-meta"
           '';
           default = pkgs.symlinkJoin { name = "belief-nexus-v1"; paths = [ nexus translator pair cli meta-cli ]; };
         in
@@ -104,7 +104,7 @@
               }
               // lib.optionalAttrs (name == "belief-nexus-translator") {
                 # The translator's pair test launches the built daemon.
-                BELIEF_NEXUS_DAEMON = "${workspaces.${pkgs.stdenv.hostPlatform.system}.packages.nexus}/bin/belief-nexus-daemon";
+                BELIEF_NEXUS_DAEMON = "${workspaces.${pkgs.stdenv.hostPlatform.system}.packages.nexus}/bin/belief-nexus";
               })
               ''
                 cp -r ${tests.src} "$NIX_BUILD_TOP/source"

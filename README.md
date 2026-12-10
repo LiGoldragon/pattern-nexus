@@ -31,8 +31,8 @@ are:
 
 ```sh
 belief-pair '{ <place-name> «<runtime-directory>» «<state-directory>» }'
-belief-nexus '<ordinary datom>'
-belief-nexus-meta '<meta datom>'
+belief '<ordinary datom>'
+belief-meta '<meta datom>'
 ```
 
 `belief-pair` takes exactly one typed `Place` and runs the pair launcher
