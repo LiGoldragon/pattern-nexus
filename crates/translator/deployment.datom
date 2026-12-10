@@ -1,5 +1,4 @@
-[ RepositoryPolling.100
-  SubscriberCapacity.64
+[ SubscriberCapacity.64
   MetaPeers.[]
   HarnessLayout.{ Codex { «.belief» «generations» «current» «.codex/config.toml» «model_instructions_file» «instructions.md» «.agents/skills» } }
   HarnessLayout.{ Claude { «.belief» «generations» «current» «CLAUDE.md» «unused-for-claude» «CLAUDE.md» «.claude/skills» } }

@@ -206,7 +206,6 @@ fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
         },
     };
     vec![
-        meta::Set::RepositoryPolling(meta::Timeout(20)),
         meta::Set::SubscriberCapacity(2),
         meta::Set::MetaPeers(wire::PeerList(vec![identity])),
         meta::Set::HarnessLayout(meta::HarnessLayout {
@@ -270,15 +269,19 @@ fn furnish_request(workspace: &Path, harness: wire::Harness, names: &[(wire::Kin
     })
 }
 
+/// Lets a direct peer child go on: its Nexus is configured as the test needs.
+fn open_gate(child: &mut Child) {
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+}
+
 #[test]
 fn direct_peer_child() {
     let Some(socket) = std::env::var_os("BELIEF_DIRECT_PEER_SOCKET") else { return };
-    let gate = std::path::PathBuf::from(std::env::var_os("BELIEF_DIRECT_PEER_GATE").unwrap());
-    for _ in 0..500 {
-        if gate.exists() { break; }
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert!(gate.exists(), "direct peer gate never opened");
+    // The parent opens the gate on stdin once the Nexus is configured.
+    let mut gate = String::new();
+    std::io::stdin().read_line(&mut gate).unwrap();
+    assert_eq!(gate.trim(), "go", "direct peer gate never opened");
     let caller = own_caller();
     let socket = Path::new(&socket);
     let authorized = std::env::var_os("BELIEF_DIRECT_PEER_AUTHORIZED").is_some();
@@ -323,11 +326,10 @@ fn nexus_process_serves_authenticated_meta_and_ordinary_signal() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&claude_workspace).unwrap();
     let current = std::env::current_exe().unwrap();
-    let authorized_gate = directory.path().join("authorized.gate");
     let mut authorized = Command::new(&current)
         .args(["--exact", "direct_peer_child", "--nocapture"])
+        .stdin(Stdio::piped())
         .env("BELIEF_DIRECT_PEER_SOCKET", &paths.public)
-        .env("BELIEF_DIRECT_PEER_GATE", &authorized_gate)
         .env("BELIEF_DIRECT_PEER_AUTHORIZED", "1")
         .env("BELIEF_DIRECT_REPOSITORY", &repository)
         .env("BELIEF_DIRECT_WORKSPACE", &workspace)
@@ -344,7 +346,7 @@ fn nexus_process_serves_authenticated_meta_and_ordinary_signal() {
         let configured = configure(&paths.meta, revision as i64, set);
         assert!(matches!(configured, meta::Output::Configured(_)), "configuration revision {revision} failed: {configured:?}");
     }
-    std::fs::write(&authorized_gate, b"go").unwrap();
+    open_gate(&mut authorized);
     assert!(authorized.wait().unwrap().success(), "configured direct peer process failed");
     assert_eq!(std::fs::read_link(claude_workspace.join("CLAUDE.md")).unwrap(), claude_workspace.join(".belief/current/CLAUDE.md"));
     assert_eq!(std::fs::read_link(claude_workspace.join(".claude/skills")).unwrap(), claude_workspace.join(".belief/current/skills"));
@@ -358,14 +360,13 @@ fn nexus_process_serves_authenticated_meta_and_ordinary_signal() {
         assert!(witness.contains("CLAUDE_SKILL_WITNESS"), "Claude omitted skill witness: {witness}");
     }
 
-    let refused_gate = directory.path().join("refused.gate");
     let mut refused = Command::new(&current)
         .args(["--exact", "direct_peer_child", "--nocapture"])
+        .stdin(Stdio::piped())
         .env("BELIEF_DIRECT_PEER_SOCKET", &paths.public)
-        .env("BELIEF_DIRECT_PEER_GATE", &refused_gate)
         .env("BELIEF_DIRECT_WORKSPACE", &workspace)
         .spawn().unwrap();
-    std::fs::write(&refused_gate, b"go").unwrap();
+    open_gate(&mut refused);
     assert!(refused.wait().unwrap().success(), "unconfigured direct peer process did not receive typed refusal");
     child.kill().unwrap();
     child.wait().unwrap();
@@ -390,7 +391,7 @@ fn every_exchange_is_answered_on_its_own_identifier_and_the_translator_restores_
     for (revision, set) in ready_sets(Vec::new()).into_iter().enumerate() {
         assert!(matches!(configure(&paths.meta, revision as i64, set), meta::Output::Configured(_)));
     }
-    let stale = configure(&paths.meta, 0, meta::Set::RepositoryPolling(meta::Timeout(25)));
+    let stale = configure(&paths.meta, 0, meta::Set::SubscriberCapacity(25));
     assert!(matches!(stale, meta::Output::ConfigureRefused(meta::ConfigurationRefusal::StaleRevision(_))), "{stale:?}");
     let restored = meta_exchange(&paths.meta, meta_call::Input::RestoreTranslatorConfiguration);
     let meta_call::Output::Restored(snapshot) = restored else { panic!("no translator settings restored: {restored:?}") };
@@ -484,6 +485,22 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
     assert!(matches!(furnished, wire::Output::Furnished(_)), "{furnished:?}");
     let signal::Frame::Changed(wire::Furnishing::Furnished(changed)) = frame() else { panic!("the next frame is not the furnishing") };
     assert_eq!(changed.workspace.0 .0, second.to_string_lossy());
+
+    // A commit on the source's main is seen by the Nexus's watch, with no
+    // polling: the subscription is told what changed.
+    std::fs::write(repository.join("spirit/core/0.md"), "The core, rewritten.\n").unwrap();
+    assert!(Command::new("git").arg("-C").arg(&repository).args(["commit", "-q", "-am", "rewrite core"]).status().unwrap().success());
+    let source_change = (0..4)
+        .find_map(|_| match frame() {
+            signal::Frame::Changed(wire::Furnishing::Changed(change)) => Some(change),
+            _ => None,
+        })
+        .expect("the subscription is told the source changed");
+    assert_eq!(
+        source_change.changed_modules.0,
+        vec![wire::ModuleName { kind: wire::Kind::Spirit, subject: wire::Subject("core".into()), version: wire::Version(0) }]
+    );
+    assert_eq!(source_change.refurnished_workspaces.0.len(), 2, "{source_change:?}");
     drop(subscription);
 
     child.kill().unwrap();

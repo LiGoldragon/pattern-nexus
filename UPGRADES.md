@@ -1,5 +1,18 @@
 # Upgrades
 
+## 1.2.0 to 1.3.0 — the repositories are watched; the configuration is read back
+
+The Nexus no longer polls. Each registered repository is watched through
+inotify where its main is written (`refs/heads` and the Git directory, for
+`packed-refs`); when one is written, every registered repository is observed
+once, and the retries of pending refurnishings and cleanups ride that same
+observation. `RepositoryPolling` leaves the meta contract (1.3.0, a2f4012),
+the deployment (eighteen settings now; the first Configure answers at revision
+21) and the Memory image's configuration. `Observe` on the meta socket answers
+`Observed` with every value set, each as the `Set` that sets it. The
+translator retries its first restore after the admission's own retry delay
+instead of a constant. The Memory image changes; none was deployed.
+
 ## 1.1.0 to 1.2.0 — the belief repositories are read; the store's names change; signal-belief-nexus 0.6.0 and meta-signal-belief-nexus 1.2.0
 
 Every member moves to 1.2.0 together, on signal-belief-nexus 0.6.0 (f313c09)

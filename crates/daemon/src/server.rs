@@ -7,15 +7,16 @@
 //! each exchange attempted on the state the [`Belief`] actor owns and
 //! answered once, or for a Subscribe with the stream of the owner's
 //! furnishings. Each external effect goes to the translator on the emission
-//! lane. Repository polling stays the Nexus's own: a thread that waits the
-//! configured interval and asks the actor to poll once.
+//! lane. Watching the repositories stays the Nexus's own: a thread waits on
+//! the kernel's word that a main may have moved, and asks the actor to
+//! observe them once ([`crate::watch`]).
 
+use crate::watch::{RepositoryWatch, Watching};
 use crate::{
     Daemon, DaemonBootstrap, EmissionPort, Event, FileMemory, Frame, PublicCall, Subscription,
 };
 use belief_nexus_wire::{meta_call, public_call, BeliefNexus, ValidAdmission};
 use emission_belief_nexus as emission;
-use meta_signal_belief_nexus as meta;
 use nexus_serving::{
     ConnectionServing, EmissionLane, Emitting, Listeners, Listening, MetaAnswering, MetaServing,
     NexusBootstrap, PeerAdmitting, PublicServing, Reply, SubscriptionClosing, TransportBounded,
@@ -152,6 +153,7 @@ impl TransportBounded for Transport {
 #[derive(kameo::Actor)]
 pub struct Belief {
     daemon: Daemon<SocketEmission, FileMemory>,
+    watch: Arc<RepositoryWatch>,
 }
 
 impl Belief {
@@ -181,9 +183,11 @@ impl Belief {
                 call.caller,
             )));
         };
-        Ok(tokio::task::block_in_place(|| {
-            self.daemon.handle_as(call, owner)
-        }))
+        let output = tokio::task::block_in_place(|| self.daemon.handle_as(call, owner));
+        if let wire::Output::Registered(state) = &output {
+            self.watch.watch(&state.repository);
+        }
+        Ok(output)
     }
 
     /// Opens a subscription for its owner, with the announcements of every
@@ -228,17 +232,11 @@ impl Belief {
         }))
     }
 
-    /// The configured repository polling interval.
+    /// Observes every registered repository once: a main may have moved.
     #[message]
-    fn polling_interval(&mut self) -> Result<Option<meta::Timeout>, Infallible> {
-        Ok(self.daemon.polling_timeout())
-    }
-
-    /// Polls every registered repository once.
-    #[message]
-    fn poll_repositories(&mut self) {
+    fn observe_repositories(&mut self) {
         tokio::task::block_in_place(|| {
-            self.daemon.poll_once();
+            self.daemon.observe_repositories();
         });
     }
 }
@@ -428,19 +426,11 @@ impl MetaAnswering for MetaDispatcher {
     }
 }
 
-/// Belief's own repository polling: wait the configured interval, then poll
-/// every registered repository once.
-fn poll(belief: kameo::actor::ActorRef<Belief>) {
-    loop {
-        let wait = belief
-            .ask(PollingInterval)
-            .blocking_send()
-            .ok()
-            .flatten()
-            .and_then(|value| u64::try_from(value.0).ok())
-            .unwrap_or(100);
-        std::thread::sleep(Duration::from_millis(wait.max(1)));
-        if belief.ask(PollRepositories).blocking_send().is_err() {
+/// Belief's own watch on its repositories: each time a main may have moved,
+/// every registered repository is observed once.
+fn follow(watch: Arc<RepositoryWatch>, belief: kameo::actor::ActorRef<Belief>) {
+    while watch.wait() {
+        if belief.ask(ObserveRepositories).blocking_send().is_err() {
             return;
         }
     }
@@ -450,7 +440,7 @@ fn poll(belief: kameo::actor::ActorRef<Belief>) {
 /// for good: the state is restored first, from the memory file in the
 /// prepared place, then both sockets are bound; each socket is accepted on a
 /// thread of its own and every connection served on the runtime, and the
-/// polling runs on a thread of its own.
+/// watch on the registered repositories waits on a thread of its own.
 pub fn run(bootstrap: NexusBootstrap) -> Result<(), Box<dyn std::error::Error>> {
     let admission = ValidAdmission::try_from(&bootstrap.admission)
         .map_err(|message| format!("invalid bootstrap admission: {message}"))?;
@@ -469,13 +459,18 @@ pub fn run(bootstrap: NexusBootstrap) -> Result<(), Box<dyn std::error::Error>> 
     )?);
     listeners.publish_public(listeners.stage_public()?);
 
+    let watch = Arc::new(RepositoryWatch::new()?);
+    for repository in daemon.registered_repositories() {
+        watch.watch(&repository);
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let belief = {
         use kameo::actor::Spawn;
         let _entered = runtime.enter();
-        Belief::spawn_with_mailbox(Belief { daemon }, kameo::mailbox::unbounded())
+        Belief::spawn_with_mailbox(Belief { daemon, watch: Arc::clone(&watch) }, kameo::mailbox::unbounded())
     };
 
     let meta = Arc::clone(&listeners);
@@ -498,8 +493,8 @@ pub fn run(bootstrap: NexusBootstrap) -> Result<(), Box<dyn std::error::Error>> 
             }
         }
     });
-    let polled = belief.clone();
-    std::thread::spawn(move || poll(polled));
+    let followed = belief.clone();
+    std::thread::spawn(move || follow(watch, followed));
 
     let dispatcher = Dispatcher {
         belief,

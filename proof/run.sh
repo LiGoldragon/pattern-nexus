@@ -43,7 +43,7 @@ for _ in $(seq 1 200); do
   sleep 0.05
 done
 
-meta="$("$pkg/bin/belief-meta" 'Configure.{ None RepositoryPolling.200 }')"
+meta="$("$pkg/bin/belief-meta" 'Configure.{ None GenerationRetention.KeepAll }')"
 [[ "$meta" == Configured.*Ready* ]]
 registered="$("$pkg/bin/belief" "Register.«$repository»")"
 [[ "$registered" == Registered.* ]]

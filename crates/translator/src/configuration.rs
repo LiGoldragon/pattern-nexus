@@ -53,12 +53,13 @@ fn translator_set_missing(sets: &[meta::Set]) -> Vec<meta::SettingName> {
     ];
     required
         .into_iter()
-        .filter(|name| !sets.iter().any(|set| setting_name_for_translator(set) == *name))
+        .filter(|name| !sets.iter().any(|set| setting_name_for_translator(set).as_ref() == Some(name)))
         .collect()
 }
 
-fn setting_name_for_translator(set: &meta::Set) -> meta::SettingName {
-    match set {
+/// The name of a setting the translator keeps; a Nexus setting has none here.
+fn setting_name_for_translator(set: &meta::Set) -> Option<meta::SettingName> {
+    Some(match set {
         meta::Set::NexusSocket(_) => meta::SettingName::NexusSocket,
         meta::Set::MetaNexusSocket(_) => meta::SettingName::MetaNexusSocket,
         meta::Set::CallTimeout(_) => meta::SettingName::CallTimeout,
@@ -67,8 +68,8 @@ fn setting_name_for_translator(set: &meta::Set) -> meta::SettingName {
         meta::Set::TranslatorFrameCapacity(_) => meta::SettingName::TranslatorFrameCapacity,
         meta::Set::TranslatorTransportTimeout(_) => meta::SettingName::TranslatorTransportTimeout,
         meta::Set::GitExecutable(_) => meta::SettingName::GitExecutable,
-        _ => meta::SettingName::RepositoryPolling,
-    }
+        _ => return None,
+    })
 }
 
 /// Which of the two keeps a setting: the translator or the Nexus.
@@ -380,7 +381,7 @@ mod tests {
                 readiness: meta::Readiness::Awaiting(vec![]),
             },
             meta::ConfiguredState {
-                set: meta::Set::RepositoryPolling(meta::Timeout(250)),
+                set: meta::Set::SubscriberCapacity(250),
                 keeper: meta::Keeper::Translator,
                 configuration_revision: meta::ConfigurationRevision(8),
                 readiness: meta::Readiness::Awaiting(vec![]),
@@ -407,11 +408,11 @@ mod tests {
         let mut nexus_owned = initial;
         nexus_owned
             .apply(&meta::ConfiguredState {
-                set: meta::Set::RepositoryPolling(meta::Timeout(250)),
+                set: meta::Set::SubscriberCapacity(250),
                 keeper: meta::Keeper::Nexus,
                 configuration_revision: meta::ConfigurationRevision(8),
                 readiness: meta::Readiness::Awaiting(unkeyed_addresses(vec![
-                    meta::SettingName::RepositoryPolling,
+                    meta::SettingName::SubscriberCapacity,
                 ])),
             })
             .unwrap();
@@ -476,7 +477,7 @@ mod tests {
         assert!(TranslatorConfiguration::from_snapshot(&duplicate).is_err());
 
         let mut nexus_owned = complete_snapshot(1);
-        nexus_owned.set_vector.push(meta::Set::RepositoryPolling(meta::Timeout(10)));
+        nexus_owned.set_vector.push(meta::Set::SubscriberCapacity(10));
         assert!(TranslatorConfiguration::from_snapshot(&nexus_owned).is_err());
 
         let mut false_readiness = complete_snapshot(1);

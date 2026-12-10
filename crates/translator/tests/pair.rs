@@ -2,9 +2,9 @@
 //! starts the built Nexus and the built translator with its deployment, and the CLIs take their
 //! datom alone, their place read from `nexus/belief.datom` under the configuration home.
 //!
-//! The same Inputs are answered with the same Outputs: the deployment's nineteen settings and the
+//! The same Inputs are answered with the same Outputs: the deployment's eighteen settings and the
 //! paired Nexus's two sockets are applied first, so the first Configure of the place is answered
-//! at revision 22, Ready. A one-answer exchange prints its answer and ends; a Subscribe prints its
+//! at revision 21, Ready. A one-answer exchange prints its answer and ends; a Subscribe prints its
 //! Opened frame and then each Changed frame; a refused Subscribe prints its refusal and ends.
 //! The state survives a restart of the pair, whose deployment the Nexus already holds.
 
@@ -200,9 +200,9 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
     let launcher = tree.launch();
 
     assert_eq!(
-        tree.meta("Configure.{ None RepositoryPolling.211 }"),
-        configured(meta::Set::RepositoryPolling(meta::Timeout(211)), 22),
-        "the deployment's nineteen settings and the paired Nexus's two sockets come first"
+        tree.meta("Configure.{ None GenerationRetention.KeepAll }"),
+        configured(meta::Set::GenerationRetention(meta::RetentionPolicy::KeepAll), 21),
+        "the deployment's eighteen settings and the paired Nexus's two sockets come first"
     );
     assert_eq!(
         tree.public("Resolve.[]"),
@@ -224,7 +224,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
                     process_id: shared_translator::ProcessId(i64::from(std::process::id())),
                 },
             }),
-            23,
+            22,
         )
     );
 
@@ -263,7 +263,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     assert_eq!(
         tree.meta("Configure.{ None SubscriberCapacity.1 }"),
-        configured(meta::Set::SubscriberCapacity(1), 24)
+        configured(meta::Set::SubscriberCapacity(1), 23)
     );
     assert_eq!(
         tree.public("Subscribe"),
@@ -283,8 +283,8 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     let restarted = tree.launch();
     assert_eq!(
-        tree.meta("Configure.{ None RepositoryPolling.212 }"),
-        configured(meta::Set::RepositoryPolling(meta::Timeout(212)), 25),
+        tree.meta("Configure.{ None GenerationRetention.KeepAll }"),
+        configured(meta::Set::GenerationRetention(meta::RetentionPolicy::KeepAll), 24),
         "a restarted pair applies none of a deployment the Nexus already holds"
     );
     let resolved = tree.public("Resolve.[ { Spirit core 0 } ]");

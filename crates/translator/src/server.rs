@@ -14,7 +14,7 @@
 //! cannot name.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use belief_nexus_wire::{meta_call, public_call, BeliefNexus, ValidAdmission};
 use emission_belief_nexus as emission;
@@ -32,10 +32,6 @@ use translator_serving::{
 
 use crate::configuration::{keeper, TranslatorConfiguration};
 use crate::emission::Attempting;
-
-/// How often the Nexus's meta socket is tried again while it is not yet
-/// answering at start, within the admission deadline.
-const RESTORE_RETRY: Duration = Duration::from_millis(10);
 
 /// The translator of one place: its settings as the Nexus answers them, and
 /// whether its deployment has been applied.
@@ -180,7 +176,9 @@ impl BeliefTranslator {
         loop {
             match self.restore() {
                 Ok(_) => break,
-                Err(_) if Instant::now() < deadline => std::thread::sleep(RESTORE_RETRY),
+                // Tried again after the admission's retry delay while the
+                // Nexus's meta socket is not yet answering.
+                Err(_) if Instant::now() < deadline => std::thread::sleep(self.shared.admission.retry_delay),
                 Err(error) => return Err(error),
             }
         }

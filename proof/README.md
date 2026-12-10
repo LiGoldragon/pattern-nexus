@@ -4,8 +4,8 @@
 ignored process proof with those exact executables. The proof starts the paired
 processes from typed bootstraps and drives configuration and ordinary work only
 through the textual meta and ordinary CLIs. It checks Resolve, Register,
-Furnish, a quiet live subscription, a Git main change observed by the watch
-poller, atomic refurnishing, and durable Memory creation.
+Furnish, a quiet live subscription, a Git main change seen by the repository
+watch, atomic refurnishing, and durable Memory creation.
 
 It also removes and restores a selected module, verifies the corresponding
 published skill path, launches the installed Codex against the furnished

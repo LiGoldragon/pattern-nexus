@@ -37,10 +37,10 @@ mod tests {
     use signal_belief_nexus as public;
 
     #[test]
-    fn the_deployment_names_nineteen_settings_each_once() {
+    fn the_deployment_names_eighteen_settings_each_once() {
         let sets = deployment_sets(include_str!("../deployment.datom")).expect("the deployment reads");
-        assert_eq!(sets.len(), 19, "{sets:?}");
-        assert_eq!(sets[0], meta::Set::RepositoryPolling(meta::Timeout(100)));
+        assert_eq!(sets.len(), 18, "{sets:?}");
+        assert_eq!(sets[0], meta::Set::SubscriberCapacity(64));
         assert!(sets.contains(&meta::Set::PlacementDefault(meta::PlacementDefault {
             kind: public::Kind::Vision,
             placement: public::Placement::Skills,
@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn a_deployment_that_is_not_a_vector_of_settings_is_refused() {
-        assert!(deployment_sets("RepositoryPolling.100").is_err());
+        assert!(deployment_sets("SubscriberCapacity.64").is_err());
         assert!(deployment_sets("[ NotASetting.1 ]").is_err());
     }
 }

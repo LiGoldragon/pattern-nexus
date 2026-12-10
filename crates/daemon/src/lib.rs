@@ -1,7 +1,7 @@
 //! Durable orchestration for Belief.
 //!
 //! Transports supply peer-bound callers and typed values. This crate owns
-//! authorization, Memory ordering, source polling, publication recovery and
+//! authorization, Memory ordering, source watching, publication recovery and
 //! repeat-identifiable subscriptions. Its sockets are served by the serving
 //! every Nexus shares (`nexus-serving`), in [`server`].
 
@@ -25,6 +25,7 @@ use std::{
 pub mod bootstrap;
 pub mod memory_files;
 pub mod server;
+pub mod watch;
 
 /// One frame of a subscription: the owner's furnished workspaces when it
 /// opens, then each furnishing.
@@ -106,7 +107,6 @@ fn unkeyed_addresses(names: Vec<meta::SettingName>) -> Vec<meta::SettingAddress>
 
 fn setting_name(set: &meta::Set) -> meta::SettingName {
     match set {
-        meta::Set::RepositoryPolling(_) => meta::SettingName::RepositoryPolling,
         meta::Set::SubscriberCapacity(_) => meta::SettingName::SubscriberCapacity,
         meta::Set::Peer(_) | meta::Set::RemovePeer(_) => meta::SettingName::OrdinaryPeers,
         meta::Set::MetaPeers(_) => meta::SettingName::MetaPeers,
@@ -395,7 +395,6 @@ mod tests {
             owner: wire::Owner::Login(translator::UserId(1000)),
             configuration: Configuration {
                 revision: meta::ConfigurationRevision(4),
-                repository_polling: Some(meta::Timeout(100)),
                 subscriber_capacity: Some(1),
                 ordinary_peers: wire::PeerList(vec![peer.clone()]),
                 meta_peers: Some(wire::PeerList(vec![peer.clone()])),
@@ -568,16 +567,16 @@ mod tests {
 
         let current = daemon.memory.configuration.revision;
         let configured = daemon.configure(MetaCall { caller: second, query: meta::Input::Configure(meta::ConfigureRequest {
-            configuration_revision_option: Some(current), set: meta::Set::RepositoryPolling(meta::Timeout(200)),
+            configuration_revision_option: Some(current), set: meta::Set::SubscriberCapacity(200),
         }) });
         assert!(matches!(configured, meta::Output::Configured(_)));
         let unconditional = daemon.configure(MetaCall { caller: translator::Caller { user_id: translator::UserId(1000), process_id: translator::ProcessId(1001) }, query: meta::Input::Configure(meta::ConfigureRequest {
-            configuration_revision_option: None, set: meta::Set::RepositoryPolling(meta::Timeout(250)),
+            configuration_revision_option: None, set: meta::Set::SubscriberCapacity(250),
         }) });
         let expected_revision = daemon.memory.configuration.revision;
         assert!(matches!(unconditional, meta::Output::Configured(meta::ConfiguredState { configuration_revision, .. }) if configuration_revision == expected_revision));
         let refused = daemon.configure(MetaCall { caller: translator::Caller { user_id: translator::UserId(2000), process_id: translator::ProcessId(999) }, query: meta::Input::Configure(meta::ConfigureRequest {
-            configuration_revision_option: Some(daemon.memory.configuration.revision), set: meta::Set::RepositoryPolling(meta::Timeout(300)),
+            configuration_revision_option: Some(daemon.memory.configuration.revision), set: meta::Set::SubscriberCapacity(300),
         }) });
         assert!(matches!(refused, meta::Output::ConfigureRefused(meta::ConfigurationRefusal::NotAuthorized(_))));
     }
@@ -594,7 +593,7 @@ mod tests {
             caller: caller(),
             query: meta::Input::Configure(meta::ConfigureRequest {
                 configuration_revision_option: Some(meta::ConfigurationRevision(i64::MAX)),
-                set: meta::Set::RepositoryPolling(meta::Timeout(200)),
+                set: meta::Set::SubscriberCapacity(200),
             }),
         });
 
@@ -871,7 +870,7 @@ mod tests {
         ));
 
         daemon.effects.replies.push_back(emission::Output::Snapshotted(next));
-        assert!(daemon.poll_once().is_empty());
+        assert!(daemon.observe_repositories().is_empty());
         assert_eq!(daemon.workspace(&workspace()).unwrap().successful.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
     }
 
@@ -1071,7 +1070,7 @@ mod tests {
         daemon.store.committed = Some(committed.clone());
         daemon.store.commit_then_panic_at = Some(daemon.store.stores + 1);
         daemon.effects.replies.push_back(emission::Output::Snapshotted(snapshot("two", "two")));
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| daemon.poll_once()));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| daemon.observe_repositories()));
         assert!(panic.is_err(), "fixture must stop after the newer source snapshot is durable");
 
         let durable = committed.lock().unwrap().clone().unwrap();
@@ -1291,7 +1290,7 @@ mod tests {
         };
         let mut daemon = Daemon::start(bootstrap(), effects, memory).unwrap();
         register(&mut daemon);
-        assert!(daemon.poll_once().is_empty());
+        assert!(daemon.observe_repositories().is_empty());
         let first = daemon.subscribe(wire::Owner::Login(caller().user_id)).unwrap();
         assert!(matches!(
             daemon.subscribe(wire::Owner::Login(caller().user_id)),
@@ -1463,7 +1462,7 @@ mod tests {
             .effects
             .replies
             .push_back(emission::Output::Snapshotted(snapshot("two", "two")));
-        let events = daemon.poll_once();
+        let events = daemon.observe_repositories();
         assert_eq!(events.len(), 2);
         assert!(matches!(&events[0].frame, Frame::Changed(wire::Furnishing::Furnished(_))));
         let Frame::Changed(wire::Furnishing::Changed(change)) = &events[1].frame else {
@@ -1518,7 +1517,7 @@ mod tests {
             emission::Output::Snapshotted(other_snapshot("other-two", "malformed")),
             emission::Output::Snapshotted(other_snapshot("other-one", "other")),
         ]);
-        assert!(daemon.poll_once().is_empty());
+        assert!(daemon.observe_repositories().is_empty());
         assert_eq!(daemon.memory, before);
         assert_eq!(daemon.store.stores, stores);
         assert_eq!(
@@ -1574,7 +1573,7 @@ mod tests {
 
         for refusal in malformed {
             daemon.effects.replies.extend([refusal, unchanged_other()]);
-            assert!(daemon.poll_once().is_empty());
+            assert!(daemon.observe_repositories().is_empty());
             assert_eq!(
                 daemon.watch_failures,
                 vec![watch_unavailable(repository(), Some(wire::SourceRevision("one".into())))]
@@ -1594,7 +1593,7 @@ mod tests {
             })),
             unchanged_other(),
         ]);
-        assert!(daemon.poll_once().is_empty());
+        assert!(daemon.observe_repositories().is_empty());
         assert_eq!(daemon.watch_failures, vec![WatchFailure {
             repository: repository(),
             source_revision_option: Some(wire::SourceRevision("one".into())),
@@ -1854,7 +1853,7 @@ mod tests {
                 publication_evidence: emission::PublicationEvidence::PermissionDenied,
             }),
         ));
-        daemon.poll_once();
+        daemon.observe_repositories();
         let events = daemon.drain(subscription.id).unwrap();
         assert!(!events.is_empty());
         assert!(events.iter().all(|event| match &event.frame {
@@ -2237,7 +2236,7 @@ mod tests {
                 publication_manifest_option: None,
             }),
         ]);
-        daemon.poll_once();
+        daemon.observe_repositories();
         let failures = daemon.drain(owned.id).unwrap();
         let expected_workspace = workspace();
         assert!(!failures.is_empty());
@@ -2393,7 +2392,7 @@ mod tests {
             .effects
             .replies
             .push_back(emission::Output::Snapshotted(snapshot("one", "one")));
-        daemon.poll_once();
+        daemon.observe_repositories();
         assert!(daemon.memory.cleanup_maintenance.is_empty());
         assert!(daemon.memory.workspaces[0].successful.is_some());
     }
@@ -2508,7 +2507,6 @@ pub trait EmissionPort {
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Configuration {
     pub revision: meta::ConfigurationRevision,
-    pub repository_polling: Option<meta::Timeout>,
     pub subscriber_capacity: Option<i64>,
     pub ordinary_peers: wire::PeerList,
     pub meta_peers: Option<wire::PeerList>,
@@ -2524,7 +2522,6 @@ impl Configuration {
     fn empty() -> Self {
         Self {
             revision: meta::ConfigurationRevision(0),
-            repository_polling: None,
             subscriber_capacity: None,
             ordinary_peers: wire::PeerList(Vec::new()),
             meta_peers: None,
@@ -2539,9 +2536,6 @@ impl Configuration {
 
     fn missing(&self) -> Vec<meta::SettingName> {
         let mut missing = Vec::new();
-        if self.repository_polling.is_none() {
-            missing.push(meta::SettingName::RepositoryPolling);
-        }
         if self.subscriber_capacity.is_none() {
             missing.push(meta::SettingName::SubscriberCapacity);
         }
@@ -2571,6 +2565,26 @@ impl Configuration {
             configuration_revision: self.revision,
             set_vector: self.translator_sets.clone(),
             readiness: if missing.is_empty() { meta::Readiness::Ready } else { meta::Readiness::Awaiting(unkeyed_addresses(missing)) },
+        }
+    }
+
+    /// Every value set, each as the Set that sets it, with the revision and
+    /// readiness they make.
+    fn current(&self) -> meta::CurrentConfiguration {
+        let mut sets: Vec<meta::Set> = Vec::new();
+        sets.extend(self.subscriber_capacity.map(meta::Set::SubscriberCapacity));
+        sets.extend(self.ordinary_peers.0.iter().cloned().map(meta::Set::Peer));
+        sets.extend(self.meta_peers.clone().map(meta::Set::MetaPeers));
+        sets.extend(self.layouts.iter().cloned().map(meta::Set::HarnessLayout));
+        sets.extend(self.placements.iter().cloned().map(meta::Set::PlacementDefault));
+        sets.push(meta::Set::GenerationRetention(self.retention.clone()));
+        sets.extend(self.nexus_frame_capacity.map(meta::Set::NexusFrameCapacity));
+        sets.extend(self.nexus_transport_timeout.map(meta::Set::NexusTransportTimeout));
+        sets.extend(self.translator_sets.iter().cloned());
+        meta::CurrentConfiguration {
+            configuration_revision: self.revision,
+            set_vector: sets,
+            readiness: self.readiness(),
         }
     }
 
@@ -2804,8 +2818,13 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         self.subscribe(owner).map_err(wire::Output::Refused)
     }
 
-    pub fn polling_timeout(&self) -> Option<meta::Timeout> {
-        self.memory.configuration.repository_polling
+    /// The repositories registered, each watched for its main moving.
+    pub fn registered_repositories(&self) -> Vec<wire::Repository> {
+        self.memory
+            .repositories
+            .iter()
+            .map(|stored| stored.snapshot.repository.clone())
+            .collect()
     }
 
     pub fn configure(&mut self, call: MetaCall) -> meta::Output {
@@ -2814,7 +2833,12 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 call.caller,
             ));
         }
-        let meta::Input::Configure(request) = call.query;
+        let request = match call.query {
+            meta::Input::Configure(request) => request,
+            meta::Input::Observe => {
+                return meta::Output::Observed(self.memory.configuration.current());
+            }
+        };
         if request.configuration_revision_option.as_ref().is_some_and(|expected|
             expected != &self.memory.configuration.revision)
         {
@@ -2827,7 +2851,6 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
         let set = request.set.clone();
         let invalid = match &set {
-            meta::Set::RepositoryPolling(value) if value.0 <= 0 => Some("must be positive"),
             meta::Set::SubscriberCapacity(value) if *value <= 0 => Some("must be positive"),
             meta::Set::GenerationRetention(meta::RetentionPolicy::KeepPrevious(value))
                 if value.0 <= 0 =>
@@ -2850,9 +2873,6 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         };
         let previous = self.memory.configuration.clone();
         match &set {
-            meta::Set::RepositoryPolling(value) => {
-                self.memory.configuration.repository_polling = Some(*value)
-            }
             meta::Set::SubscriberCapacity(value) => {
                 self.memory.configuration.subscriber_capacity = Some(*value)
             }
@@ -2929,7 +2949,9 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .collect()
     }
 
-    pub fn poll_once(&mut self) -> Vec<Event> {
+    /// Observes every registered repository once, then retries what failed
+    /// before: the watch calls it whenever a main may have moved.
+    pub fn observe_repositories(&mut self) -> Vec<Event> {
         let offset = self.events.len();
         self.watch_failures.clear();
         let repositories: Vec<_> = self

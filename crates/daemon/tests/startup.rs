@@ -84,7 +84,6 @@ fn image_bytes(path: &Path) -> Vec<u8> {
         owner: wire::Owner::Login(user()),
         configuration: belief_nexus_daemon::Configuration {
             revision: meta::ConfigurationRevision(0),
-            repository_polling: None,
             subscriber_capacity: None,
             ordinary_peers: wire::PeerList(Vec::new()),
             meta_peers: None,
