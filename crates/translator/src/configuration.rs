@@ -1,12 +1,7 @@
-//! The translator's own settings, kept by the Nexus beside its own under one
-//! coherent configuration revision, and followed here from each answer the
-//! Nexus gives.
-//!
-//! Hand-written: the settings are the meta contract's types held as a value
-//! the translator changes; the fault is declared in `ethos/translator.ethos`.
+//! The configuration carried by a single emission, validated before execution.
 
 use crate::generated::ConfigurationFault;
-use belief_nexus_wire::{Addressing, Setting, TranslatorLacking};
+use belief_nexus_wire::{Addressing, TranslatorLacking};
 use meta_signal_belief_nexus as meta;
 use signal_belief_nexus as public;
 use translator_serving::ValidTextBudget;
@@ -17,260 +12,49 @@ impl From<&str> for ConfigurationFault {
     }
 }
 
-/// The translator's settings as the Nexus last answered them, at the
-/// configuration revision they stand at.
-#[derive(Clone, Debug, Default)]
-pub struct TranslatorConfiguration {
-    revision: Option<meta::ConfigurationRevision>,
-    nexus_socket: Option<meta::SocketPath>,
-    meta_nexus_socket: Option<meta::SocketPath>,
-    call_timeout: Option<meta::Timeout>,
-    output_limit: Option<meta::ByteLimit>,
-    text_budget: Option<meta::Budget>,
-    frame_capacity: Option<meta::ByteLimit>,
-    transport_timeout: Option<meta::Timeout>,
-    git_executable: Option<public::ExecutablePath>,
-    snapshot_ready: bool,
+/// The executable named by a validated snapshot. Nothing survives the call.
+pub(crate) struct TranslatorConfiguration<'a> {
+    pub(crate) git_executable: Option<&'a public::ExecutablePath>,
 }
 
-/// The settings a snapshot names, checked whole: a translator setting
-/// each, once, at a revision that is not negative, ready only as its
-/// settings make it.
-impl TryFrom<&meta::TranslatorConfiguration> for TranslatorConfiguration {
+impl<'a> TryFrom<&'a meta::TranslatorConfiguration> for TranslatorConfiguration<'a> {
     type Error = ConfigurationFault;
 
-    fn try_from(snapshot: &meta::TranslatorConfiguration) -> Result<Self, Self::Error> {
+    fn try_from(snapshot: &'a meta::TranslatorConfiguration) -> Result<Self, Self::Error> {
         if snapshot.configuration_revision.0 < 0 {
-            return Err(ConfigurationFault::from("negative configuration revision"));
+            return Err("negative configuration revision".into());
         }
-        let mut configuration = Self::default();
+        let mut git_executable = None;
         let mut seen = std::collections::HashSet::new();
         for set in &snapshot.set_vector {
-            if set.keeper() != meta::Keeper::Translator {
-                return Err(ConfigurationFault::from("Nexus-owned setting in translator snapshot"));
-            }
             if !seen.insert(std::mem::discriminant(set)) {
-                return Err(ConfigurationFault::from("duplicate translator setting"));
+                return Err("duplicate setting in emission snapshot".into());
             }
-            configuration.apply_set(set.clone())?;
-        }
-        configuration.revision = Some(snapshot.configuration_revision);
-        configuration.snapshot_ready = matches!(snapshot.readiness, meta::Readiness::Ready);
-        let derived = if configuration.missing().is_empty() {
-            meta::Readiness::Ready
-        } else {
-            meta::Readiness::Awaiting(configuration.missing().unkeyed_addresses())
-        };
-        if derived != snapshot.readiness {
-            return Err(ConfigurationFault::from("translator readiness is not derived from its settings"));
-        }
-        Ok(configuration)
-    }
-}
-
-/// A translator's settings as they follow the Nexus's answers.
-pub trait Following {
-    /// Takes the Nexus's snapshot of the settings, at its revision or a later one.
-    fn restore(&mut self, snapshot: &meta::TranslatorConfiguration) -> Result<(), ConfigurationFault>;
-
-    /// The configuration revision the settings stand at, once it is known.
-    fn revision(&self) -> Option<&meta::ConfigurationRevision>;
-
-    /// Follows one Configured answer of the Nexus.
-    fn apply(&mut self, configured: &meta::ConfiguredState) -> Result<(), ConfigurationFault>;
-
-    /// Every translator setting is set and the Nexus last answered ready.
-    fn ready(&self) -> bool;
-}
-
-impl Following for TranslatorConfiguration {
-    /// Takes the Nexus's snapshot of the translator's settings, at its
-    /// revision or a later one; an older snapshot changes nothing.
-    fn restore(&mut self, snapshot: &meta::TranslatorConfiguration) -> Result<(), ConfigurationFault> {
-        if snapshot.configuration_revision.0 < 0 {
-            return Err(ConfigurationFault::from("negative configuration revision"));
-        }
-        if self
-            .revision
-            .as_ref()
-            .is_some_and(|current| snapshot.configuration_revision.0 < current.0)
-        {
-            return Err(ConfigurationFault::from("stale configuration snapshot"));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut candidate = self.clone();
-        for set in &snapshot.set_vector {
-            if set.keeper() != meta::Keeper::Translator || !seen.insert(std::mem::discriminant(set)) {
-                return Err(ConfigurationFault::from("invalid translator configuration snapshot"));
-            }
-            candidate.apply_set(set.clone())?;
-        }
-        candidate.revision = Some(snapshot.configuration_revision);
-        let stored_missing = snapshot.set_vector.translator_missing();
-        let derived = if stored_missing.is_empty() {
-            meta::Readiness::Ready
-        } else {
-            meta::Readiness::Awaiting(stored_missing.unkeyed_addresses())
-        };
-        if derived != snapshot.readiness {
-            return Err(ConfigurationFault::from("translator readiness is not derived from its stored settings"));
-        }
-        candidate.snapshot_ready = matches!(snapshot.readiness, meta::Readiness::Ready);
-        *self = candidate;
-        Ok(())
-    }
-
-    fn revision(&self) -> Option<&meta::ConfigurationRevision> {
-        self.revision.as_ref()
-    }
-
-    /// Follows one Configured answer of the Nexus. The next revision is
-    /// applied; a revision the settings already stand at or past is already
-    /// reflected and changes nothing; a skipped revision, a keeper that does
-    /// not keep its setting or an exhausted revision is refused and leaves
-    /// the settings whole.
-    fn apply(&mut self, configured: &meta::ConfiguredState) -> Result<(), ConfigurationFault> {
-        if configured.keeper != configured.set.keeper() {
-            return Err(ConfigurationFault::from("configured keeper does not own its setting"));
-        }
-        let expected = match self.revision.as_ref() {
-            Some(revision) => revision
-                .0
-                .checked_add(1)
-                .ok_or_else(|| ConfigurationFault::from("non-coherent configuration revision"))?,
-            None => 0,
-        };
-        if configured.configuration_revision.0 < expected {
-            return Ok(());
-        }
-        if configured.configuration_revision.0 != expected {
-            return Err(ConfigurationFault::from("non-coherent configuration revision"));
-        }
-        let mut candidate = self.clone();
-        if configured.keeper == meta::Keeper::Translator {
-            candidate.apply_set(configured.set.clone())?;
-        }
-        candidate.revision = Some(configured.configuration_revision);
-        candidate.snapshot_ready = matches!(configured.readiness, meta::Readiness::Ready);
-        *self = candidate;
-        Ok(())
-    }
-
-    /// Every translator setting is set, and the Nexus last answered the
-    /// configuration ready.
-    fn ready(&self) -> bool {
-        self.snapshot_ready && self.missing().is_empty()
-    }
-}
-
-/// A translator's settings taking one setting of their own.
-trait Applying {
-    /// Takes one translator-owned setting, refusing one that is invalid.
-    fn apply_set(&mut self, setting: meta::Set) -> Result<(), ConfigurationFault>;
-}
-
-impl Applying for TranslatorConfiguration {
-    fn apply_set(&mut self, setting: meta::Set) -> Result<(), ConfigurationFault> {
-        match setting {
-            meta::Set::NexusSocket(value) => self.nexus_socket = Some(value),
-            meta::Set::MetaNexusSocket(value) => self.meta_nexus_socket = Some(value),
-            meta::Set::CallTimeout(value) if value.0 > 0 => self.call_timeout = Some(value),
-            meta::Set::OutputLimit(value) if value.0 > 0 => self.output_limit = Some(value),
-            meta::Set::TextBudget(value)
-                if ValidTextBudget::try_from(&translator_serving::TextLimits {
+            match set {
+                meta::Set::NexusSocket(_) | meta::Set::MetaNexusSocket(_) => {}
+                meta::Set::CallTimeout(value) | meta::Set::TranslatorTransportTimeout(value)
+                    if value.0 > 0 => {}
+                meta::Set::OutputLimit(value) if value.0 > 0 => {}
+                meta::Set::TextBudget(value) if ValidTextBudget::try_from(&translator_serving::TextLimits {
                     node_limit: translator_serving::NodeLimit(value.node_limit.0),
                     depth_limit: translator_serving::DepthLimit(value.depth_limit.0),
-                })
-                .is_ok() =>
-            {
-                self.text_budget = Some(value)
+                }).is_ok() => {}
+                meta::Set::TranslatorFrameCapacity(value)
+                    if usize::try_from(value.0).ok().is_some_and(|n| n > 0 && n <= signal::MAXIMUM_SIGNAL_BYTES) => {}
+                meta::Set::GitExecutable(value) if !value.0.is_empty() => git_executable = Some(value),
+                _ => return Err("invalid setting in emission snapshot".into()),
             }
-            meta::Set::TranslatorFrameCapacity(value)
-                if usize::try_from(value.0)
-                    .ok()
-                    .is_some_and(|capacity| capacity > 0 && capacity <= signal::MAXIMUM_SIGNAL_BYTES) =>
-            {
-                self.frame_capacity = Some(value)
-            }
-            meta::Set::TranslatorTransportTimeout(value) if value.0 > 0 => {
-                self.transport_timeout = Some(value)
-            }
-            meta::Set::GitExecutable(value) if !value.0.is_empty() => {
-                self.git_executable = Some(value)
-            }
-            _ => return Err(ConfigurationFault::from("invalid translator-owned setting")),
         }
-        Ok(())
-    }
-}
-
-/// A translator's settings reporting what is not yet set.
-trait Lacking {
-    /// The translator settings not yet set.
-    fn missing(&self) -> Vec<meta::SettingName>;
-}
-
-impl Lacking for TranslatorConfiguration {
-    fn missing(&self) -> Vec<meta::SettingName> {
-        let mut missing = Vec::new();
-        if self.nexus_socket.is_none() {
-            missing.push(meta::SettingName::NexusSocket);
+        let missing = snapshot.set_vector.translator_missing();
+        let derived = if missing.is_empty() {
+            meta::Readiness::Ready
+        } else {
+            meta::Readiness::Awaiting(missing.unkeyed_addresses())
+        };
+        if derived != snapshot.readiness {
+            return Err("translator readiness is not derived from its settings".into());
         }
-        if self.meta_nexus_socket.is_none() {
-            missing.push(meta::SettingName::MetaNexusSocket);
-        }
-        if self.call_timeout.is_none() {
-            missing.push(meta::SettingName::CallTimeout);
-        }
-        if self.output_limit.is_none() {
-            missing.push(meta::SettingName::OutputLimit);
-        }
-        if self.text_budget.is_none() {
-            missing.push(meta::SettingName::TextBudget);
-        }
-        if self.frame_capacity.is_none() {
-            missing.push(meta::SettingName::TranslatorFrameCapacity);
-        }
-        if self.transport_timeout.is_none() {
-            missing.push(meta::SettingName::TranslatorTransportTimeout);
-        }
-        if self.git_executable.is_none() {
-            missing.push(meta::SettingName::GitExecutable);
-        }
-        missing
-    }
-}
-
-/// A translator's settings read for the values the translator works under.
-pub trait SettingsReading {
-    /// The ordinary Nexus socket, once it is set.
-    fn ordinary_nexus_socket(&self) -> Option<&str>;
-
-    /// The text budget ordinary text is read within, once it is set.
-    fn text_budget(&self) -> Option<ValidTextBudget>;
-
-    /// The Git executable, once it is set.
-    fn git_executable(&self) -> Option<&str>;
-}
-
-impl SettingsReading for TranslatorConfiguration {
-    fn ordinary_nexus_socket(&self) -> Option<&str> {
-        self.nexus_socket.as_ref().map(|value| value.0.as_str())
-    }
-
-    /// The text budget ordinary text is read within, once it is set.
-    fn text_budget(&self) -> Option<ValidTextBudget> {
-        self.text_budget.as_ref().and_then(|value| {
-            ValidTextBudget::try_from(&translator_serving::TextLimits {
-                node_limit: translator_serving::NodeLimit(value.node_limit.0),
-                depth_limit: translator_serving::DepthLimit(value.depth_limit.0),
-            })
-            .ok()
-        })
-    }
-
-    fn git_executable(&self) -> Option<&str> {
-        self.git_executable.as_ref().map(|value| value.0.as_str())
+        Ok(Self { git_executable })
     }
 }
 
@@ -301,168 +85,10 @@ mod tests {
         }
     }
 
-    fn assert_same_configuration(actual: &TranslatorConfiguration, expected: &TranslatorConfiguration) {
-        assert_eq!(actual.revision, expected.revision);
-        assert_eq!(actual.nexus_socket, expected.nexus_socket);
-        assert_eq!(actual.meta_nexus_socket, expected.meta_nexus_socket);
-        assert_eq!(actual.call_timeout, expected.call_timeout);
-        assert_eq!(actual.output_limit, expected.output_limit);
-        assert_eq!(actual.text_budget, expected.text_budget);
-        assert_eq!(actual.frame_capacity, expected.frame_capacity);
-        assert_eq!(actual.transport_timeout, expected.transport_timeout);
-        assert_eq!(actual.git_executable, expected.git_executable);
-        assert_eq!(actual.snapshot_ready, expected.snapshot_ready);
-    }
-
     #[test]
-    fn configuration_rejects_revision_gaps_without_mutation() {
-        let mut configuration = TranslatorConfiguration::default();
-        let gap = meta::ConfiguredState {
-            set: meta::Set::CallTimeout(meta::Timeout(100)),
-            keeper: meta::Keeper::Translator,
-            configuration_revision: meta::ConfigurationRevision(2),
-            readiness: meta::Readiness::Awaiting(vec![]),
-        };
-        assert!(configuration.apply(&gap).is_err());
-        assert!(configuration.revision().is_none());
-        let first = meta::ConfiguredState {
-            configuration_revision: meta::ConfigurationRevision(0),
-            ..gap
-        };
-        configuration.apply(&first).unwrap();
-        assert_eq!(configuration.revision(), Some(&meta::ConfigurationRevision(0)));
-    }
-
-    #[test]
-    fn a_revision_already_reflected_changes_nothing() {
-        let initial = TranslatorConfiguration::try_from(&complete_snapshot(8)).unwrap();
-        let mut configuration = initial.clone();
-        configuration
-            .apply(&meta::ConfiguredState {
-                set: meta::Set::NexusSocket(meta::SocketPath("earlier".into())),
-                keeper: meta::Keeper::Translator,
-                configuration_revision: meta::ConfigurationRevision(7),
-                readiness: meta::Readiness::Ready,
-            })
-            .unwrap();
-        assert_same_configuration(&configuration, &initial);
-    }
-
-    #[test]
-    fn configuration_refuses_exhausted_revision_without_mutation() {
-        let mut configuration =
-            TranslatorConfiguration::try_from(&complete_snapshot(i64::MAX)).unwrap();
-        let exhausted = meta::ConfiguredState {
-            set: meta::Set::NexusSocket(meta::SocketPath("changed".into())),
-            keeper: meta::Keeper::Translator,
-            configuration_revision: meta::ConfigurationRevision(i64::MIN),
-            readiness: meta::Readiness::Ready,
-        };
-
-        assert!(configuration.apply(&exhausted).is_err());
-        assert_eq!(configuration.revision(), Some(&meta::ConfigurationRevision(i64::MAX)));
-        assert_eq!(configuration.ordinary_nexus_socket(), Some("ordinary"));
-        assert!(configuration.ready());
-    }
-
-    #[test]
-    fn configured_keeper_must_own_its_setting_before_any_state_changes() {
-        let initial = TranslatorConfiguration::try_from(&complete_snapshot(7)).unwrap();
-        for mismatched in [
-            meta::ConfiguredState {
-                set: meta::Set::NexusSocket(meta::SocketPath("changed".into())),
-                keeper: meta::Keeper::Nexus,
-                configuration_revision: meta::ConfigurationRevision(8),
-                readiness: meta::Readiness::Awaiting(vec![]),
-            },
-            meta::ConfiguredState {
-                set: meta::Set::SubscriberCapacity(250),
-                keeper: meta::Keeper::Translator,
-                configuration_revision: meta::ConfigurationRevision(8),
-                readiness: meta::Readiness::Awaiting(vec![]),
-            },
-        ] {
-            let mut configuration = initial.clone();
-            assert!(configuration.apply(&mismatched).is_err());
-            assert_same_configuration(&configuration, &initial);
-        }
-
-        let mut translator_owned = initial.clone();
-        translator_owned
-            .apply(&meta::ConfiguredState {
-                set: meta::Set::NexusSocket(meta::SocketPath("changed".into())),
-                keeper: meta::Keeper::Translator,
-                configuration_revision: meta::ConfigurationRevision(8),
-                readiness: meta::Readiness::Ready,
-            })
-            .unwrap();
-        assert_eq!(translator_owned.revision(), Some(&meta::ConfigurationRevision(8)));
-        assert_eq!(translator_owned.ordinary_nexus_socket(), Some("changed"));
-        assert!(translator_owned.ready());
-
-        let mut nexus_owned = initial;
-        nexus_owned
-            .apply(&meta::ConfiguredState {
-                set: meta::Set::SubscriberCapacity(250),
-                keeper: meta::Keeper::Nexus,
-                configuration_revision: meta::ConfigurationRevision(8),
-                readiness: meta::Readiness::Awaiting(vec![
-                    meta::SettingName::SubscriberCapacity,
-                ].unkeyed_addresses()),
-            })
-            .unwrap();
-        assert_eq!(nexus_owned.revision(), Some(&meta::ConfigurationRevision(8)));
-        assert_eq!(nexus_owned.ordinary_nexus_socket(), Some("ordinary"));
-        assert!(!nexus_owned.ready());
-    }
-
-    #[test]
-    fn snapshots_refuse_negative_revisions_before_construction_or_restore_mutation() {
-        for invalid in [-1, i64::MIN] {
-            let mut snapshot = complete_snapshot(invalid);
-            snapshot.set_vector[0] = meta::Set::NexusSocket(meta::SocketPath("invalid".into()));
-            assert!(TranslatorConfiguration::try_from(&snapshot).is_err());
-
-            let mut current = TranslatorConfiguration::try_from(&complete_snapshot(8)).unwrap();
-            let before = current.clone();
-            assert!(current.restore(&snapshot).is_err());
-            assert_same_configuration(&current, &before);
-        }
-
-        let zero = complete_snapshot(0);
-        assert_eq!(
-            TranslatorConfiguration::try_from(&zero).unwrap().revision(),
-            Some(&meta::ConfigurationRevision(0))
-        );
-        let mut restored = TranslatorConfiguration::default();
-        restored.restore(&zero).unwrap();
-        assert_eq!(restored.revision(), Some(&meta::ConfigurationRevision(0)));
-        assert!(restored.ready());
-    }
-
-    #[test]
-    fn restore_refuses_stale_snapshots_and_reconciles_equal_or_newer_revisions() {
-        let initial = TranslatorConfiguration::try_from(&complete_snapshot(8)).unwrap();
-
-        let mut stale = complete_snapshot(7);
-        stale.set_vector[0] = meta::Set::NexusSocket(meta::SocketPath("stale".into()));
-        let mut current = initial.clone();
-        assert!(current.restore(&stale).is_err());
-        assert_same_configuration(&current, &initial);
-
-        let mut equal = complete_snapshot(8);
-        equal.set_vector[0] = meta::Set::NexusSocket(meta::SocketPath("equal".into()));
-        current.restore(&equal).unwrap();
-        assert_eq!(current.revision(), Some(&meta::ConfigurationRevision(8)));
-        assert_eq!(current.ordinary_nexus_socket(), Some("equal"));
-        assert!(current.ready());
-
-        let mut newer = complete_snapshot(10);
-        newer.set_vector[0] = meta::Set::NexusSocket(meta::SocketPath("newer".into()));
-        current.restore(&newer).unwrap();
-        assert_eq!(current.revision(), Some(&meta::ConfigurationRevision(10)));
-        assert_eq!(current.ordinary_nexus_socket(), Some("newer"));
-        assert!(current.ready());
+    fn snapshots_refuse_negative_revisions() {
+        assert!(TranslatorConfiguration::try_from(&complete_snapshot(-1)).is_err());
+        assert!(TranslatorConfiguration::try_from(&complete_snapshot(0)).is_ok());
     }
 
     #[test]

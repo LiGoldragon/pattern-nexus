@@ -1,5 +1,5 @@
 //! The real Nexus process, paired with this test process as its translator: its meta and public
-//! sockets speak the exchange layer (greet, Open, Answer, End), a one-answer exchange is answered
+//! sockets speak the exchange layer (greet, Query, Answer, End), a one-answer exchange is answered
 //! once and ended, a Subscribe is answered with the frames of a stream and a refused one is
 //! answered once and ended, direct peers are admitted by their configured binding, and the state
 //! survives a restart.
@@ -40,12 +40,12 @@ fn public_answers(socket: &Path, caller: translator::Caller, query: wire::Input)
         capacity(),
     )
     .unwrap();
-    let exchange = connection
+    connection
         .open(public_call::Input::Call(public_call::Call_Data { caller, query }))
         .unwrap();
     let mut answers = Vec::new();
     connection
-        .follow::<ExchangeError>(exchange, |response| {
+        .follow::<ExchangeError>(|response| {
             match response {
                 public_call::Output::Answered(output) => answers.push(output),
                 public_call::Output::Failed(message) => panic!("the Nexus failed: {message}"),
@@ -72,10 +72,10 @@ fn meta_exchange(socket: &Path, input: meta_call::Input) -> meta_call::Output {
         capacity(),
     )
     .unwrap();
-    let exchange = connection.open(input).unwrap();
+    connection.open(input).unwrap();
     let mut answers = Vec::new();
     connection
-        .follow::<ExchangeError>(exchange, |response| {
+        .follow::<ExchangeError>(|response| {
             answers.push(response);
             Ok(())
         })
@@ -97,6 +97,29 @@ fn configure(socket: &Path, revision: i64, set: meta::Set) -> meta::Output {
     ) {
         meta_call::Output::Answered(output) => output,
         other => panic!("configuration revision {revision} was not answered: {other:?}"),
+    }
+}
+
+/// The configuration a running Nexus holds, as its meta socket answers an Observe.
+fn observe(socket: &Path) -> meta::CurrentConfiguration {
+    let observed = meta_exchange(
+        socket,
+        meta_call::Input::Call(meta_call::Call_Data { caller: own_caller(), query: meta::Input::Observe }),
+    );
+    let meta_call::Output::Answered(meta::Output::Observed(current)) = observed else {
+        panic!("the configuration is observed: {observed:?}")
+    };
+    current
+}
+
+/// Each set configured in turn, from the revision the Nexus stands at: a fresh Nexus has already
+/// taken its deployment and its own two sockets.
+fn configure_each(socket: &Path, sets: Vec<meta::Set>) {
+    let start = observe(socket).configuration_revision.0;
+    for (at, set) in sets.into_iter().enumerate() {
+        let revision = start + at as i64;
+        let configured = configure(socket, revision, set);
+        assert!(matches!(configured, meta::Output::Configured(_)), "configuration revision {revision} failed: {configured:?}");
     }
 }
 
@@ -156,8 +179,17 @@ fn bootstrap(place: translator::Place) -> NexusBootstrap {
     }
 }
 
-fn spawn_nexus(bootstrap: &NexusBootstrap) -> Child {
+/// An empty deployment compiled into Signal, written in the test's directory, outside its place:
+/// the Nexus starts unconfigured, as each test then configures it over the meta socket.
+fn empty_deployment(directory: &Path) -> PathBuf {
+    let path = directory.join("deployment.signal");
+    std::fs::write(&path, Vec::<meta::Set>::new().signalize().unwrap().bytes()).unwrap();
+    path
+}
+
+fn spawn_nexus(bootstrap: &NexusBootstrap, deployment: &Path) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_belief-nexus"))
+        .arg(deployment)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -194,7 +226,7 @@ fn layout(settings: &str, instructions_setting: &str, instructions: &str, skills
     }
 }
 
-/// Every setting a ready Nexus needs, its ordinary peers as given.
+/// Every setting a ready Nexus needs but the two sockets it sets itself, its ordinary peers as given.
 fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
     let caller = own_caller();
     let identity = translator::PeerBinding {
@@ -225,8 +257,6 @@ fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
         }),
         meta::Set::NexusFrameCapacity(meta::ByteLimit(1_000_000)),
         meta::Set::NexusTransportTimeout(meta::Timeout(1_000)),
-        meta::Set::NexusSocket(meta::SocketPath("unused".into())),
-        meta::Set::MetaNexusSocket(meta::SocketPath("unused-meta".into())),
         meta::Set::CallTimeout(meta::Timeout(1_000)),
         meta::Set::OutputLimit(meta::ByteLimit(1_000_000)),
         meta::Set::TextBudget(meta::Budget {
@@ -315,7 +345,7 @@ fn nexus_process_serves_authenticated_meta_and_ordinary_signal() {
     let bootstrap = bootstrap(place(directory.path(), "process"));
     let paths = SocketPaths::from(&bootstrap.place);
     serve_emissions(&paths.translator);
-    let mut child = spawn_nexus(&bootstrap);
+    let mut child = spawn_nexus(&bootstrap, &empty_deployment(directory.path()));
     wait_for(&paths.meta);
     wait_for(&paths.public);
     let repository = directory.path().join("beliefs");
@@ -341,10 +371,7 @@ fn nexus_process_serves_authenticated_meta_and_ordinary_signal() {
             process_id: translator::ProcessId(i64::from(authorized.id())),
         },
     };
-    for (revision, set) in ready_sets(vec![binding]).into_iter().enumerate() {
-        let configured = configure(&paths.meta, revision as i64, set);
-        assert!(matches!(configured, meta::Output::Configured(_)), "configuration revision {revision} failed: {configured:?}");
-    }
+    configure_each(&paths.meta, ready_sets(vec![binding]));
     open_gate(&mut authorized);
     assert!(authorized.wait().unwrap().success(), "configured direct peer process failed");
     assert_eq!(std::fs::read_link(claude_workspace.join("CLAUDE.md")).unwrap(), claude_workspace.join(".belief/current/CLAUDE.md"));
@@ -372,12 +399,12 @@ fn nexus_process_serves_authenticated_meta_and_ordinary_signal() {
 }
 
 #[test]
-fn every_exchange_is_answered_on_its_own_identifier_and_the_translator_restores_its_settings() {
+fn every_exchange_is_answered_on_its_own_connection_and_the_configuration_is_observed() {
     let directory = tempfile::tempdir().unwrap();
     let bootstrap = bootstrap(place(directory.path(), "exchange"));
     let paths = SocketPaths::from(&bootstrap.place);
     serve_emissions(&paths.translator);
-    let mut child = spawn_nexus(&bootstrap);
+    let mut child = spawn_nexus(&bootstrap, &empty_deployment(directory.path()));
     wait_for(&paths.meta);
     wait_for(&paths.public);
     assert!(
@@ -387,45 +414,41 @@ fn every_exchange_is_answered_on_its_own_identifier_and_the_translator_restores_
     // A refused Subscribe is answered once and its exchange ended, as every exchange is.
     let refused = public_answers(&paths.public, own_caller(), wire::Input::Subscribe);
     assert_eq!(refused, vec![wire::Output::Refused(wire::Refusal::NotReady)], "a refused Subscribe ends after its refusal");
-    for (revision, set) in ready_sets(Vec::new()).into_iter().enumerate() {
-        assert!(matches!(configure(&paths.meta, revision as i64, set), meta::Output::Configured(_)));
-    }
+    configure_each(&paths.meta, ready_sets(Vec::new()));
     let stale = configure(&paths.meta, 0, meta::Set::SubscriberCapacity(25));
     assert!(matches!(stale, meta::Output::ConfigureRefused(meta::ConfigurationRefusal::StaleRevision(_))), "{stale:?}");
-    let restored = meta_exchange(&paths.meta, meta_call::Input::RestoreTranslatorConfiguration);
-    let meta_call::Output::Restored(snapshot) = restored else { panic!("no translator settings restored: {restored:?}") };
-    assert_eq!(snapshot.readiness, meta::Readiness::Ready);
-    assert_eq!(snapshot.set_vector.len(), 8, "the eight translator-kept settings: {snapshot:?}");
+    let current = observe(&paths.meta);
+    assert_eq!(current.readiness, meta::Readiness::Ready);
+    for own in [
+        meta::Set::NexusSocket(meta::SocketPath(paths.public.to_string_lossy().into_owned())),
+        meta::Set::MetaNexusSocket(meta::SocketPath(paths.meta.to_string_lossy().into_owned())),
+    ] {
+        assert!(current.set_vector.contains(&own), "the Nexus holds its own socket {own:?}: {current:?}");
+    }
 
-    // Two exchanges open on one connection are each answered on their own identifier.
-    let stream = UnixStream::connect(&paths.public).unwrap();
-    let mut connection = QueryingConnection::<public_call::Input, public_call::Output>::greeted(
-        stream,
-        Patience::Until(Instant::now() + Duration::from_secs(30)),
-        capacity(),
-    )
-    .unwrap();
+    // Two exchanges, each on its own connection, are each answered.
     let call = |query| public_call::Input::Call(public_call::Call_Data { caller: own_caller(), query });
-    let first = connection.open(call(wire::Input::Resolve(Vec::new()))).unwrap();
-    let second = connection.open(call(wire::Input::Resolve(Vec::new()))).unwrap();
-    assert_ne!(first, second);
-    let mut answered = Vec::new();
-    while answered.len() < 2 {
+    for _ in 0..2 {
+        let stream = UnixStream::connect(&paths.public).unwrap();
+        let mut connection = QueryingConnection::<public_call::Input, public_call::Output>::greeted(
+            stream,
+            Patience::Until(Instant::now() + Duration::from_secs(30)),
+            capacity(),
+        )
+        .unwrap();
+        connection.open(call(wire::Input::Resolve(Vec::new()))).unwrap();
         match connection.delivery().unwrap() {
-            Some(Delivery::Answer(answer)) => {
-                assert!(matches!(answer.response, public_call::Output::Answered(wire::Output::Resolved(_))));
-                answered.push(answer.exchange);
+            Some(Delivery::Answer(response)) => {
+                assert!(matches!(response, public_call::Output::Answered(wire::Output::Resolved(_))));
             }
-            Some(_) => {}
-            None => panic!("the connection closed before both answers"),
+            Some(_) => panic!("the connection gave no answer"),
+            None => panic!("the connection closed before its answer"),
         }
     }
-    assert!(answered.contains(&first) && answered.contains(&second));
-    drop(connection);
 
     // A connection that does not greet first is ended.
     let mut ungreeted = UnixStream::connect(&paths.public).unwrap();
-    let opening = signal::Dispatch::Open(signal::Opening { exchange: first, query: call(wire::Input::Resolve(Vec::new())) });
+    let opening = signal::Dispatch::Query(call(wire::Input::Resolve(Vec::new())));
     ungreeted.write_frame(&FrameBody::from(opening.signalize().unwrap().bytes().to_vec()), capacity()).unwrap();
     ungreeted.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut ending = Vec::new();
@@ -442,12 +465,10 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
     let bootstrap = bootstrap(place(directory.path(), "stream"));
     let paths = SocketPaths::from(&bootstrap.place);
     serve_emissions(&paths.translator);
-    let mut child = spawn_nexus(&bootstrap);
+    let mut child = spawn_nexus(&bootstrap, &empty_deployment(directory.path()));
     wait_for(&paths.meta);
     wait_for(&paths.public);
-    for (revision, set) in ready_sets(Vec::new()).into_iter().enumerate() {
-        assert!(matches!(configure(&paths.meta, revision as i64, set), meta::Output::Configured(_)));
-    }
+    configure_each(&paths.meta, ready_sets(Vec::new()));
     let repository = directory.path().join("beliefs");
     repository_fixture(&repository);
     let first = directory.path().join("first");
@@ -466,11 +487,11 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
         capacity(),
     )
     .unwrap();
-    let exchange = subscription
+    subscription
         .open(public_call::Input::Call(public_call::Call_Data { caller: own_caller(), query: wire::Input::Subscribe }))
         .unwrap();
     let mut frame = || match subscription.delivery().unwrap() {
-        Some(Delivery::Answer(answer)) if answer.exchange == exchange => match answer.response {
+        Some(Delivery::Answer(response)) => match response {
             public_call::Output::Answered(wire::Output::Subscribed(frame)) => frame,
             other => panic!("a subscription answered something else: {other:?}"),
         },
@@ -509,7 +530,7 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
             std::fs::remove_file(socket).unwrap();
         }
     }
-    let mut restarted = spawn_nexus(&bootstrap);
+    let mut restarted = spawn_nexus(&bootstrap, &empty_deployment(directory.path()));
     wait_for(&paths.public);
     let resolved = public(&paths.public, own_caller(), wire::Input::Resolve(vec![wire::ModuleName { kind: wire::Kind::Spirit, subject: wire::Subject("core".into()), version: wire::Version(0) }]));
     let wire::Output::Resolved(resolution) = resolved else { panic!("the restarted Nexus did not resolve: {resolved:?}") };

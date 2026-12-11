@@ -13,14 +13,14 @@
 
 use crate::watch::{RepositoryWatch, WatchOpening, Watching};
 use crate::{
-    Answering, BeliefMatrix, Daemon, DaemonBootstrap, EmissionPort, Event, FileStarting, Frame, OwnerGranting,
+    Answering, BeliefMatrix, Daemon, DaemonBootstrap, DeploymentSource, EmissionPort, Event, FileStarting, Frame, OwnerGranting,
     PublicCall, RepositoryObserving, Subscribing, Subscription,
 };
 use belief_nexus_wire::{meta_call, public_call, BeliefNexus, ValidAdmission};
 use emission_belief_nexus as emission;
 use nexus_serving::{
     ConnectionServing, EmissionLane, Emitting, Listeners, Listening, MetaAnswering, MetaServing,
-    NexusBootstrap, PeerAdmitting, PublicServing, Reply, SubscriptionClosing, TransportBounded,
+    PeerAdmitting, PublicServing, Reply, SubscriptionClosing, TransportBounded,
 };
 use signal_belief_nexus as wire;
 use std::convert::Infallible;
@@ -459,32 +459,28 @@ impl Following for RepositoryWatch {
     }
 }
 
-/// A Nexus bootstrap that can be run.
+/// A Nexus bootstrap, with the deployment its place starts with, that can be run.
 pub trait NexusRunning {
     /// Starts the Nexus its bootstrap names and serves it until a listener fails
     /// for good: the state is restored first, from the memory file in the
-    /// prepared place, then both sockets are bound; each socket is accepted on a
+    /// prepared place, or, where that holds nothing yet, the deployment is
+    /// applied and stored; then both sockets are bound; each socket is accepted on a
     /// thread of its own and every connection served on the runtime, and the
     /// watch on the registered repositories waits on a thread of its own.
     fn run(self) -> Result<(), Box<dyn std::error::Error>>;
 }
 
-impl NexusRunning for NexusBootstrap {
+impl<D: DeploymentSource + Clone> NexusRunning for DaemonBootstrap<D> {
     fn run(self) -> Result<(), Box<dyn std::error::Error>> {
-        let admission = ValidAdmission::try_from(&self.admission)
+        let admission = ValidAdmission::try_from(&self.nexus.admission)
             .map_err(|message| format!("invalid bootstrap admission: {message}"))?;
-        let paths = SocketPaths::from(&self.place);
-        let daemon = Daemon::start_file(
-            DaemonBootstrap {
-                nexus: self.clone(),
-            },
-            SocketEmission::new(&paths, admission),
-        )
-        .map_err(|error| format!("bootstrap: {error:?}"))?;
+        let paths = SocketPaths::from(&self.nexus.place);
+        let daemon = Daemon::start_file(self.clone(), SocketEmission::new(&paths, admission))
+            .map_err(|error| format!("bootstrap: {error:?}"))?;
         let listeners = Arc::new(Listeners::<BeliefNexus>::bind(
-            &self.place,
+            &self.nexus.place,
             admission,
-            self.peer_identity,
+            self.nexus.peer_identity,
         )?);
         listeners.publish_public(listeners.stage_public()?);
 

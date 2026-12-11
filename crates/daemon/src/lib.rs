@@ -40,9 +40,45 @@ pub use store::{BeliefMatrix, MatrixOpening};
 /// opens, then each furnishing.
 pub type Frame = signal::Frame<wire::Workspaces, wire::Furnishing>;
 
+/// What a Nexus starts from: its bootstrap, and what its place's deployment is read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DaemonBootstrap {
+pub struct DaemonBootstrap<D = DeploymentFile> {
     pub nexus: NexusBootstrap,
+    pub deployment: D,
+}
+
+/// The settings a place starts with: applied by the Nexus at its first start,
+/// to a Matrix that holds nothing yet. A Matrix that exists holds the
+/// configuration, and its deployment is not read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Deployment(pub Vec<meta::Set>);
+
+/// The Signal file a place's deployment is compiled into, `belief-compile-deployment`'s output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeploymentFile(pub PathBuf);
+
+/// What a place's deployment is read from, read only when the Matrix holds nothing yet.
+pub trait DeploymentSource {
+    /// The deployment, or why it cannot be read.
+    fn deployment(&self) -> Result<Deployment, BootstrapError>;
+}
+
+impl DeploymentSource for Deployment {
+    fn deployment(&self) -> Result<Deployment, BootstrapError> {
+        Ok(self.clone())
+    }
+}
+
+impl DeploymentSource for DeploymentFile {
+    fn deployment(&self) -> Result<Deployment, BootstrapError> {
+        use signal::Restorable as _;
+        let bytes = std::fs::read(&self.0)
+            .map_err(|error| BootstrapError::Deployment(format!("{}: {error}", self.0.display())))?;
+        signal::Signal::<Vec<meta::Set>>::from(bytes)
+            .restore()
+            .map(Deployment)
+            .map_err(|error| BootstrapError::Deployment(format!("{}: {error:?}", self.0.display())))
+    }
 }
 
 /// A memory image the core is rebuilt from.
@@ -382,7 +418,7 @@ mod tests {
         }
     }
 
-    fn bootstrap() -> DaemonBootstrap {
+    fn bootstrap() -> DaemonBootstrap<Deployment> {
         DaemonBootstrap {
             nexus: NexusBootstrap {
                 place: translator::Place {
@@ -401,6 +437,7 @@ mod tests {
                 },
                 instance_id: nexus_serving::InstanceId("unit".into()),
             },
+            deployment: Deployment::default(),
         }
     }
 
@@ -2657,6 +2694,8 @@ pub enum BootstrapError {
     CorruptState,
     Refused(bootstrap::BootstrapRefusal),
     Preparation(String),
+    /// The deployment of a Matrix that holds nothing yet could not be read; nothing is stored.
+    Deployment(String),
 }
 
 /// The one Matrix path of a bootstrap, after it is validated and its Place prepared. Nothing is
@@ -2696,11 +2735,14 @@ pub trait MemoryStore {
 /// A Daemon that starts from the Matrix file its bootstrap names.
 pub trait FileStarting: Starting<Store = BeliefMatrix> {
     /// Opens the Matrix file in the prepared place of the bootstrap and starts from it.
-    fn start_file(bootstrap: DaemonBootstrap, effects: Self::Effects) -> Result<Self, BootstrapError>;
+    fn start_file<D: DeploymentSource>(
+        bootstrap: DaemonBootstrap<D>,
+        effects: Self::Effects,
+    ) -> Result<Self, BootstrapError>;
 }
 
 impl<E: EmissionPort> FileStarting for Daemon<E, BeliefMatrix> {
-    fn start_file(bootstrap: DaemonBootstrap, effects: E) -> Result<Self, BootstrapError> {
+    fn start_file<D: DeploymentSource>(bootstrap: DaemonBootstrap<D>, effects: E) -> Result<Self, BootstrapError> {
         let store = BeliefMatrix::open(&bootstrap.nexus.prepared_memory(NexusBootstrap::effective_user())?).map_err(BootstrapError::Memory)?;
         Self::start(bootstrap, effects, store)
     }
@@ -2725,6 +2767,100 @@ impl Default for Configuration {
             nexus_frame_capacity_option: None,
             nexus_transport_timeout_option: None,
             translator_sets: TranslatorSets(Vec::new()),
+        }
+    }
+}
+
+/// A configuration taking one setting.
+trait Configuring {
+    /// Takes one set at the next revision, or refuses it and stays whole.
+    fn apply(&mut self, set: &meta::Set) -> Result<(), meta::ConfigurationRefusal>;
+}
+
+impl Configuring for Configuration {
+    fn apply(&mut self, set: &meta::Set) -> Result<(), meta::ConfigurationRefusal> {
+        let invalid = match set {
+            meta::Set::SubscriberCapacity(value) if *value <= 0 => Some("must be positive"),
+            meta::Set::GenerationRetention(meta::RetentionPolicy::KeepPrevious(value))
+                if value.0 <= 0 =>
+            {
+                Some("must be positive")
+            }
+            _ => None,
+        };
+        if let Some(message) = invalid {
+            return Err(meta::ConfigurationRefusal::Invalid(meta::Invalid {
+                setting_address: set.address(),
+                string: message.into(),
+            }));
+        }
+        let Some(next_revision) = self.configuration_revision.0.checked_add(1) else {
+            return Err(meta::ConfigurationRefusal::Unavailable);
+        };
+        match set {
+            meta::Set::SubscriberCapacity(value) => {
+                self.subscriber_capacity_option = Some(SubscriberCapacity(*value))
+            }
+            meta::Set::Peer(binding) => {
+                let peers = &mut self.ordinary_peers.0 .0;
+                peers.retain(|current| current.peer_id != binding.peer_id);
+                peers.push(binding.clone());
+            }
+            meta::Set::RemovePeer(peer_id) => {
+                self.ordinary_peers.0 .0.retain(|current| &current.peer_id != peer_id);
+            }
+            meta::Set::MetaPeers(value) => {
+                self.meta_peers_option = Some(MetaPeers(value.clone()))
+            }
+            meta::Set::HarnessLayout(value) => {
+                self.harness_layout_vector.retain(|current| current.harness != value.harness);
+                self.harness_layout_vector.push(value.clone());
+            }
+            meta::Set::PlacementDefault(value) => {
+                self.placement_default_vector.retain(|current| current.kind != value.kind);
+                self.placement_default_vector.push(value.clone());
+            }
+            meta::Set::GenerationRetention(value) => {
+                self.retention_policy = value.clone()
+            }
+            meta::Set::NexusFrameCapacity(value) => self.nexus_frame_capacity_option = Some(NexusFrameCapacity(*value)),
+            meta::Set::NexusTransportTimeout(value) => self.nexus_transport_timeout_option = Some(NexusTransportTimeout(*value)),
+            meta::Set::NexusSocket(_)
+            | meta::Set::MetaNexusSocket(_)
+            | meta::Set::CallTimeout(_)
+            | meta::Set::OutputLimit(_)
+            | meta::Set::TextBudget(_)
+            | meta::Set::TranslatorFrameCapacity(_)
+            | meta::Set::TranslatorTransportTimeout(_)
+            | meta::Set::GitExecutable(_) => {
+                // The settings an emission carries, kept together as the translator's sets.
+                let name = set.address();
+                self.translator_sets.0.retain(|current| current.address() != name);
+                self.translator_sets.0.push(set.clone());
+            }
+        }
+        self.configuration_revision.0 = next_revision;
+        Ok(())
+    }
+}
+
+/// A configuration taking the deployment a place starts with.
+trait Deploying {
+    /// Applies each set of the deployment, then the Nexus's own two sockets, each at the next
+    /// revision. A set the configuration refuses is reported and passed over.
+    fn deploy(&mut self, deployment: &Deployment, paths: &server::SocketPaths);
+}
+
+impl Deploying for Configuration {
+    fn deploy(&mut self, deployment: &Deployment, paths: &server::SocketPaths) {
+        let sockets = [
+            meta::Set::NexusSocket(meta::SocketPath(paths.public.to_string_lossy().into_owned())),
+            meta::Set::MetaNexusSocket(meta::SocketPath(paths.meta.to_string_lossy().into_owned())),
+        ];
+        for set in deployment.0.iter().chain(sockets.iter()) {
+            if let Err(refusal) = self.apply(set) {
+                eprintln!("Belief Nexus deployment: {set:?} refused: {refusal:?}");
+            }
         }
     }
 }
@@ -2779,7 +2915,7 @@ impl ReadinessReporting for Configuration {
 
 /// A configuration described to the translator and to the meta caller.
 trait ConfigurationReporting {
-    /// The settings the translator keeps, with the revision and readiness they make.
+    /// The settings an emission carries, with the revision and readiness they make.
     fn translator_configuration(&self) -> meta::TranslatorConfiguration;
 
     /// Every value set, each as the Set that sets it, with the revision and
@@ -2902,9 +3038,11 @@ pub trait Starting: Sized {
     /// The Matrix the Daemon keeps its memory in.
     type Store;
 
-    /// Starts a Daemon from its bootstrap, its emission lane and its Matrix: the state held is restored, and what a restart leaves pending is recovered.
-    fn start(
-        bootstrap: DaemonBootstrap,
+    /// Starts a Daemon from its bootstrap, its emission lane and its Matrix: a Matrix that holds
+    /// nothing yet takes the deployment, read then and only then, and is stored with it before
+    /// anything else; the state held is restored, and what a restart leaves pending is recovered.
+    fn start<D: DeploymentSource>(
+        bootstrap: DaemonBootstrap<D>,
         effects: Self::Effects,
         store: Self::Store,
     ) -> Result<Self, BootstrapError>;
@@ -2914,19 +3052,23 @@ impl<E: EmissionPort, M: MemoryStore> Starting for Daemon<E, M> {
     type Effects = E;
     type Store = M;
 
-    fn start(
-        bootstrap: DaemonBootstrap,
+    fn start<D: DeploymentSource>(
+        bootstrap: DaemonBootstrap<D>,
         effects: E,
         mut store: M,
     ) -> Result<Self, BootstrapError> {
         bootstrap.nexus.validate_bootstrap()?;
         let loaded = store.load().map_err(BootstrapError::Memory)?;
         let bootstrap_owner = bootstrap::Owning::owner(&bootstrap.nexus);
-        let memory = loaded.clone().unwrap_or_else(|| MemoryImage::from(bootstrap_owner));
+        let mut memory = loaded.clone().unwrap_or_else(|| MemoryImage::from(bootstrap_owner));
         if memory.next_event_sequence < 1 || memory.configuration.configuration_revision.0 < 0 {
             return Err(BootstrapError::CorruptState);
         }
         if loaded.is_none() {
+            memory.configuration.deploy(
+                &bootstrap.deployment.deployment()?,
+                &server::SocketPaths::from(&bootstrap.nexus.place),
+            );
             store.store(&memory).map_err(BootstrapError::Memory)?;
         }
         let core = memory.rebuild_core().map_err(|_| BootstrapError::CorruptState)?;
@@ -3018,72 +3160,16 @@ impl<E: EmissionPort, M: MemoryStore> Answering for Daemon<E, M> {
             ));
         }
         let set = request.set.clone();
-        let invalid = match &set {
-            meta::Set::SubscriberCapacity(value) if *value <= 0 => Some("must be positive"),
-            meta::Set::GenerationRetention(meta::RetentionPolicy::KeepPrevious(value))
-                if value.0 <= 0 =>
-            {
-                Some("must be positive")
-            }
-            _ => None,
-        };
-        if let Some(message) = invalid {
-            return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Invalid(
-                meta::Invalid {
-                    keeper: meta::Keeper::Nexus,
-                    setting_address: set.address(),
-                    string: message.into(),
-                },
-            ));
-        }
-        let Some(next_revision) = self.memory.configuration.configuration_revision.0.checked_add(1) else {
-            return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Unavailable);
-        };
         let previous = self.memory.configuration.clone();
-        match &set {
-            meta::Set::SubscriberCapacity(value) => {
-                self.memory.configuration.subscriber_capacity_option = Some(SubscriberCapacity(*value))
-            }
-            meta::Set::Peer(binding) => {
-                let peers = &mut self.memory.configuration.ordinary_peers.0 .0;
-                peers.retain(|current| current.peer_id != binding.peer_id);
-                peers.push(binding.clone());
-            }
-            meta::Set::RemovePeer(peer_id) => {
-                self.memory.configuration.ordinary_peers.0 .0.retain(|current| &current.peer_id != peer_id);
-            }
-            meta::Set::MetaPeers(value) => {
-                self.memory.configuration.meta_peers_option = Some(MetaPeers(value.clone()))
-            }
-            meta::Set::HarnessLayout(value) => {
-                self.memory.configuration.harness_layout_vector.retain(|current| current.harness != value.harness);
-                self.memory.configuration.harness_layout_vector.push(value.clone());
-            }
-            meta::Set::PlacementDefault(value) => {
-                self.memory.configuration.placement_default_vector.retain(|current| current.kind != value.kind);
-                self.memory.configuration.placement_default_vector.push(value.clone());
-            }
-            meta::Set::GenerationRetention(value) => {
-                self.memory.configuration.retention_policy = value.clone()
-            }
-            meta::Set::NexusFrameCapacity(value) => self.memory.configuration.nexus_frame_capacity_option = Some(NexusFrameCapacity(*value)),
-            meta::Set::NexusTransportTimeout(value) => self.memory.configuration.nexus_transport_timeout_option = Some(NexusTransportTimeout(*value)),
-            _ if set.keeper() == meta::Keeper::Translator => {
-                let name = set.address();
-                self.memory.configuration.translator_sets.0.retain(|current| current.address() != name);
-                self.memory.configuration.translator_sets.0.push(set.clone());
-            }
-            _ => unreachable!("all Nexus-owned settings are handled above"),
+        if let Err(refusal) = self.memory.configuration.apply(&set) {
+            return meta::Output::ConfigureRefused(refusal);
         }
-        self.memory.configuration.configuration_revision.0 = next_revision;
         if self.persist().is_err() {
             self.memory.configuration = previous;
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Unavailable);
         }
-        let keeper = set.keeper();
         meta::Output::Configured(meta::ConfiguredState {
             set,
-            keeper,
             configuration_revision: self.memory.configuration.configuration_revision,
             readiness: self.memory.configuration.readiness(),
         })
@@ -3092,9 +3178,6 @@ impl<E: EmissionPort, M: MemoryStore> Answering for Daemon<E, M> {
     fn meta_transport(&mut self, input: meta_call::Input) -> meta_call::Output {
         match input {
             meta_call::Input::Call(call) => meta_call::Output::Answered(self.configure(call)),
-            meta_call::Input::RestoreTranslatorConfiguration => {
-                meta_call::Output::Restored(self.memory.configuration.translator_configuration())
-            }
         }
     }
 

@@ -5,8 +5,8 @@
 
 use belief_nexus_daemon::bootstrap::RunningUser;
 use belief_nexus_daemon::{
-    BeliefMatrix, BootstrapError, Daemon, DaemonBootstrap, EmissionPort, FileStarting, MatrixOpening,
-    MemoryImage, MemoryStore, OrdinaryPeers, PreparesMemory, TranslatorSets,
+    BeliefMatrix, BootstrapError, Daemon, DaemonBootstrap, Deployment, DeploymentFile, EmissionPort,
+    FileStarting, MatrixOpening, MemoryImage, MemoryStore, OrdinaryPeers, PreparesMemory, TranslatorSets,
 };
 use nexus_serving::{InstanceId, NexusBootstrap};
 use emission_belief_nexus as emission;
@@ -35,6 +35,12 @@ impl Tree {
     }
     fn state(&self) -> PathBuf {
         self.path().join("state/nexus/belief")
+    }
+    /// An empty deployment, compiled into Signal, in the tree but outside the place.
+    fn deployment(&self) -> PathBuf {
+        let path = self.path().join("deployment.signal");
+        std::fs::write(&path, Vec::<meta::Set>::new().signalize().unwrap().bytes()).unwrap();
+        path
     }
     fn legacy(&self) -> PathBuf {
         self.path().join("state/metaflow/belief")
@@ -142,7 +148,7 @@ fn a_legacy_only_state_directory_is_moved_intact_and_the_real_store_is_loaded_no
         Some(&original),
         "the store survived the move"
     );
-    let daemon = Daemon::start_file(DaemonBootstrap { nexus: value }, NoEmission)
+    let daemon = Daemon::start_file(DaemonBootstrap { nexus: value, deployment: Deployment::default() }, NoEmission)
         .expect("start over the moved store");
     drop(daemon);
     assert_eq!(
@@ -239,7 +245,7 @@ fn an_invalid_bootstrap_has_no_effect_through_the_library_either() {
             !tree.path().join("state").exists() && !tree.path().join("run").exists(),
             "{place:?}"
         );
-        let started = Daemon::start_file(DaemonBootstrap { nexus: value }, NoEmission);
+        let started = Daemon::start_file(DaemonBootstrap { nexus: value, deployment: Deployment::default() }, NoEmission);
         assert!(started.is_err());
         assert!(
             !tree.path().join("state").exists(),
@@ -250,8 +256,10 @@ fn an_invalid_bootstrap_has_no_effect_through_the_library_either() {
 
 // The real daemon process.
 
-fn spawn() -> Child {
+/// The real daemon, given the deployment `Tree::deployment` writes.
+fn spawn(deployment: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_belief-nexus"))
+        .arg(deployment)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -287,7 +295,7 @@ fn nothing_made(tree: &Tree) -> bool {
 #[test]
 fn a_frame_that_is_not_a_bootstrap_is_refused_before_it_is_read() {
     let tree = Tree::new();
-    let mut first = spawn();
+    let mut first = spawn(&tree.deployment());
     frame(&mut first, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     assert!(exits(&mut first), "a frame of no bootstrap is refused");
     let mut bytes = standard(&tree)
@@ -296,10 +304,10 @@ fn a_frame_that_is_not_a_bootstrap_is_refused_before_it_is_read() {
         .bytes()
         .to_vec();
     bytes.truncate(bytes.len() / 2);
-    let mut second = spawn();
+    let mut second = spawn(&tree.deployment());
     frame(&mut second, bytes);
     assert!(exits(&mut second), "a cut bootstrap is refused");
-    let mut third = spawn();
+    let mut third = spawn(&tree.deployment());
     drop(third.stdin.take());
     assert!(exits(&mut third), "an empty pipe is refused");
     assert!(
@@ -312,7 +320,7 @@ fn a_frame_that_is_not_a_bootstrap_is_refused_before_it_is_read() {
 fn an_invalid_direct_bootstrap_is_refused_with_no_directory_socket_or_store() {
     let tree = Tree::new();
     for value in invalid_bootstraps(&tree) {
-        let mut child = spawn();
+        let mut child = spawn(&tree.deployment());
         frame(&mut child, value.signalize().unwrap().bytes().to_vec());
         assert!(exits(&mut child), "{value:?}");
     }
@@ -328,7 +336,7 @@ fn a_valid_direct_bootstrap_does_prepare_and_bind() {
             &tree.path().join("custom-state"),
         ),
     );
-    let mut child = spawn();
+    let mut child = spawn(&tree.deployment());
     frame(&mut child, value.signalize().unwrap().bytes().to_vec());
     let socket = tree.path().join("custom-run/belief.sock");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -421,11 +429,76 @@ fn a_retained_old_bootstrap_sent_as_the_first_frame_is_refused_before_any_effect
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&old)
         .unwrap()
         .to_vec();
-    let mut child = spawn();
+    let mut child = spawn(&tree.deployment());
     frame(&mut child, bytes);
     assert!(exits(&mut child), "the old frame is not a bootstrap");
     assert!(
         nothing_made(&tree),
         "no directory, socket or store was made"
     );
+}
+
+/// A deployment whose first set the configuration refuses: it is reported and passed over, and
+/// the rest is applied.
+fn deployment() -> Deployment {
+    Deployment(vec![
+        meta::Set::SubscriberCapacity(0),
+        meta::Set::SubscriberCapacity(64),
+        meta::Set::GitExecutable(wire::ExecutablePath("/example/bin/git".into())),
+    ])
+}
+
+#[test]
+fn a_fresh_matrix_is_stored_first_with_the_deployment_and_a_held_one_takes_none() {
+    let tree = Tree::new();
+    let value = standard(&tree);
+    let path = value.prepared_memory(NexusBootstrap::effective_user()).expect("prepared");
+    let daemon = Daemon::start_file(
+        DaemonBootstrap { nexus: value.clone(), deployment: deployment() },
+        NoEmission,
+    )
+    .expect("a fresh start");
+    drop(daemon);
+    let stored = loaded_image(&path).expect("the first stored image");
+    assert_eq!(
+        stored.configuration.configuration_revision,
+        meta::ConfigurationRevision(4),
+        "two of the deployment's sets, then the Nexus's two sockets, one revision each"
+    );
+    assert_eq!(stored.configuration.subscriber_capacity_option.map(|capacity| capacity.0), Some(64));
+    assert_eq!(
+        stored.configuration.translator_sets,
+        TranslatorSets(vec![
+            meta::Set::GitExecutable(wire::ExecutablePath("/example/bin/git".into())),
+            meta::Set::NexusSocket(meta::SocketPath(tree.runtime().join("belief.sock").to_string_lossy().into_owned())),
+            meta::Set::MetaNexusSocket(meta::SocketPath(
+                tree.runtime().join("belief-meta.sock").to_string_lossy().into_owned()
+            )),
+        ])
+    );
+
+    let held = Daemon::start_file(
+        DaemonBootstrap { nexus: value, deployment: DeploymentFile(tree.path().join("missing.signal")) },
+        NoEmission,
+    )
+    .expect("a restart, its deployment file gone");
+    drop(held);
+    assert_eq!(
+        loaded_image(&path),
+        Some(stored),
+        "a Matrix that exists holds the configuration, and its deployment is not read"
+    );
+}
+
+#[test]
+fn a_fresh_matrix_whose_deployment_cannot_be_read_stores_nothing() {
+    let tree = Tree::new();
+    let value = standard(&tree);
+    let path = value.prepared_memory(NexusBootstrap::effective_user()).expect("prepared");
+    let started = Daemon::start_file(
+        DaemonBootstrap { nexus: value, deployment: DeploymentFile(tree.path().join("missing.signal")) },
+        NoEmission,
+    );
+    assert!(matches!(started, Err(BootstrapError::Deployment(_))), "{:?}", started.err());
+    assert_eq!(loaded_image(&path), None, "nothing is stored, so a later start applies the deployment");
 }

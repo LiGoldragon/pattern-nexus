@@ -1,6 +1,6 @@
 [package]
 name = "emission-belief-nexus"
-version = "1.4.4"
+version = "1.4.5"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -13,8 +13,8 @@ default = []
 datom = ["dep:datom-codec", "dep:protos", "signal-belief-nexus/datom", "meta-signal-belief-nexus/datom"]
 
 [dependencies]
-datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "09a0526", optional = true }
-protos = { git = "https://github.com/LiGoldragon/protos", rev = "c93b598", optional = true }
+datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c", optional = true }
+protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3", optional = true }
 rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 signal.workspace = true
 signal-belief-nexus.workspace = true

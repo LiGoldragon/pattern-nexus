@@ -9,24 +9,31 @@
 extern crate alloc;
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
 pub struct Call_Data {
     pub caller: shared_translator::Caller,
     pub query: meta_signal_belief_nexus::Input,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
 pub enum Input {
     Call(Call_Data),
-    RestoreTranslatorConfiguration,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
 pub enum Output {
     Answered(meta_signal_belief_nexus::Output),
-    Restored(meta_signal_belief_nexus::TranslatorConfiguration),
     Failed(alloc::string::String),
 }
 #[rustfmt::skip]
@@ -36,9 +43,6 @@ pub trait Answering {
         &self,
         call: &Call_Data,
     ) -> core::result::Result<meta_signal_belief_nexus::Output, Output>;
-    fn restore_translator_configuration(
-        &self,
-    ) -> core::result::Result<meta_signal_belief_nexus::TranslatorConfiguration, Output>;
 }
 #[rustfmt::skip]
 pub trait Answerable {
@@ -52,11 +56,6 @@ impl Answerable for Input {
         match self {
             Input::Call(carried) => {
                 nexus.call(carried).map_or_else(|refusal| refusal, Output::Answered)
-            }
-            Input::RestoreTranslatorConfiguration => {
-                nexus
-                    .restore_translator_configuration()
-                    .map_or_else(|refusal| refusal, Output::Restored)
             }
         }
     }

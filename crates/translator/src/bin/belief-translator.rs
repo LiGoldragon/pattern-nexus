@@ -1,25 +1,11 @@
-use belief_nexus_translator::{BeliefTranslator, Deploying, DeploymentReading};
+use belief_nexus_translator::BeliefTranslator;
 use translator_serving::{BootstrapReading, TranslatorBootstrap, TranslatorServing};
 
-/// The translator takes its deployment, the settings its place starts with,
-/// as its one argument, and its bootstrap from the pair launcher on standard
-/// input. It serves at once and applies the deployment beside; a deployment
-/// that cannot be applied ends it, and its pair with it.
+/// The translator takes its bootstrap from the pair launcher on standard
+/// input and serves at once. It keeps nothing: the Nexus applies the
+/// deployment itself, at its first start.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = std::env::args().skip(1);
-    let (Some(deployment), None) = (arguments.next(), arguments.next()) else {
-        return Err("usage: belief-translator '<deployment>'".into());
-    };
-    let sets = deployment.deployment_sets()?;
     let bootstrap = TranslatorBootstrap::read_standard_input()?;
-    let translator = BeliefTranslator::try_from(&bootstrap)?;
-    let deploying = translator.clone();
-    std::thread::spawn(move || {
-        if let Err(error) = deploying.deploy(sets) {
-            eprintln!("Belief Nexus translator deployment failed: {error}");
-            std::process::exit(1);
-        }
-    });
-    translator.serve(&bootstrap)?;
+    BeliefTranslator.serve(&bootstrap)?;
     Ok(())
 }

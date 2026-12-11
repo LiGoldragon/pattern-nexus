@@ -1,6 +1,6 @@
 [package]
 name = "belief-nexus-translator"
-version = "1.4.4"
+version = "1.4.5"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -17,20 +17,18 @@ datom = []
 [dependencies]
 belief-nexus-wire = { path = "../wire", features = ["datom"] }
 emission-belief-nexus = { path = "../emission", features = ["datom"] }
-datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "09a0526" }
-protos = { git = "https://github.com/LiGoldragon/protos", rev = "c93b598" }
+datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
+protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
 rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 signal.workspace = true
 signal-belief-nexus = { workspace = true, features = ["datom"] }
 meta-signal-belief-nexus = { workspace = true, features = ["datom"] }
 shared-translator = { workspace = true, features = ["text"] }
-nexus-exchange = { workspace = true, features = ["datom"] }
-nexus-querying.workspace = true
 translator-client = { workspace = true, features = ["datom"] }
 translator-serving = { workspace = true, features = ["text"] }
-nix = { version = "0.30", features = ["fs", "poll", "process", "signal", "socket", "user"] }
 
 [dev-dependencies]
+nix = { version = "0.30", features = ["process", "signal", "user"] }
 tempfile = "3"
 
 [lints.rust]

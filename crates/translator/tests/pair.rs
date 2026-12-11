@@ -1,10 +1,11 @@
 //! The real pair as a place starts it, in an isolated temporary tree: the shared pair launcher
-//! starts the built Nexus and the built translator with its deployment, and the CLIs take their
-//! datom alone, their place read from `nexus/belief.datom` under the configuration home.
+//! starts the built Nexus with its deployment, compiled into Signal by the built
+//! `belief-compile-deployment`, and the built translator, which takes nothing; the CLIs take their datom
+//! alone, their place read from `nexus/belief.datom` under the configuration home.
 //!
-//! The same Inputs are answered with the same Outputs: the deployment's eighteen settings and the
-//! paired Nexus's two sockets are applied first, so the first Configure of the place is answered
-//! at revision 21, Ready. A one-answer exchange prints its answer and ends; a Subscribe prints its
+//! The same Inputs are answered with the same Outputs: the Nexus applies the deployment's eighteen
+//! settings and its own two sockets before it binds a socket, so the first Configure of the place
+//! is answered at revision 21, Ready. A one-answer exchange prints its answer and ends; a Subscribe prints its
 //! Opened frame and then each Changed frame; a refused Subscribe prints its refusal and ends.
 //! The state survives a restart of the pair, whose deployment the Nexus already holds.
 
@@ -74,13 +75,26 @@ impl Tree {
         self.path().join("state")
     }
 
-    /// The translator executable the launcher starts: the built translator, given the deployment.
-    fn deployed_translator(&self) -> PathBuf {
+    /// The Nexus executable the launcher starts: the built Nexus, given the deployment compiled
+    /// into Signal by the built `belief-compile-deployment`, which reads its text on standard input.
+    fn deployed_nexus(&self) -> PathBuf {
+        use std::io::Write as _;
         let deployment = include_str!("../deployment.datom").replace("@git@", &git().to_string_lossy());
-        let script = self.path().join("belief-translator-deployed");
+        let mut compiler = Command::new(env!("CARGO_BIN_EXE_belief-compile-deployment"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        compiler.stdin.take().unwrap().write_all(deployment.as_bytes()).unwrap();
+        let compiled = compiler.wait_with_output().unwrap();
+        assert!(compiled.status.success(), "the deployment compiles: {compiled:?}");
+        let signal = self.path().join("belief-deployment.signal");
+        std::fs::write(&signal, compiled.stdout).unwrap();
+        let script = self.path().join("belief-nexus-deployed");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nexec '{}' '{}'\n", env!("CARGO_BIN_EXE_belief-translator"), deployment),
+            format!("#!/bin/sh\nexec '{}' '{}'\n", nexus_daemon().display(), signal.display()),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -91,8 +105,8 @@ impl Tree {
         let place = format!("{{ {PLACE} «{}» «{}» }}", self.runtime().display(), self.state().display());
         let child = Command::new(env!("CARGO_BIN_EXE_belief-pair"))
             .arg(place)
-            .arg(nexus_daemon())
-            .arg(self.deployed_translator())
+            .arg(self.deployed_nexus())
+            .arg(env!("CARGO_BIN_EXE_belief-translator"))
             .args(["70000", "8388608", "25", "100000", "64"])
             .spawn()
             .unwrap();
@@ -169,7 +183,6 @@ fn stop(mut launcher: Child) {
 fn configured(set: meta::Set, revision: i64) -> meta::Output {
     meta::Output::Configured(meta::ConfiguredState {
         set,
-        keeper: meta::Keeper::Nexus,
         configuration_revision: meta::ConfigurationRevision(revision),
         readiness: meta::Readiness::Ready,
     })

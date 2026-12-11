@@ -1,7 +1,7 @@
 //! Restoring and doing one emission attempt under the translator settings its
 //! wire value carries.
 
-use crate::configuration::{Following as _, SettingsReading as _, TranslatorConfiguration};
+use crate::configuration::TranslatorConfiguration;
 use crate::generated::ConfigurationFault;
 use emission_belief_nexus as emission;
 use emission_belief_nexus::{Executing as _, FileEmission};
@@ -30,16 +30,16 @@ impl TryFrom<emission::EmissionAttempt> for RestoredEmissionAttempt {
 
     fn try_from(attempt: emission::EmissionAttempt) -> Result<Self, Self::Error> {
         let configuration = TranslatorConfiguration::try_from(&attempt.translator_configuration)?;
-        if configuration.revision() != Some(&attempt.configuration_revision) {
+        if attempt.translator_configuration.configuration_revision != attempt.configuration_revision {
             return Err(ConfigurationFault(
                 "emission attempt revision does not match its snapshot".into(),
             ));
         }
-        let git = configuration.git_executable().ok_or_else(|| {
+        let git = configuration.git_executable.ok_or_else(|| {
             ConfigurationFault("emission attempt is awaiting Git executable".into())
         })?;
         let executor =
-            FileEmission::try_from(std::path::PathBuf::from(git)).map_err(ConfigurationFault)?;
+            FileEmission::try_from(std::path::PathBuf::from(&git.0)).map_err(ConfigurationFault)?;
         Ok(Self {
             configuration_revision: attempt.configuration_revision,
             emission: attempt.emission,

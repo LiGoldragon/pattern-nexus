@@ -61,16 +61,13 @@ impl PlaceNaming for BeliefNexus {
     }
 }
 
-/// What a setting says of itself: its name, its address and its keeper.
+/// What a setting says of itself: its name and its address.
 pub trait Setting {
     /// The name of the setting this set changes.
     fn name(&self) -> meta::SettingName;
 
     /// The name of the setting this set changes, with its key where it has one.
     fn address(&self) -> meta::SettingAddress;
-
-    /// Which of the two keeps the setting: the translator or the Nexus.
-    fn keeper(&self) -> meta::Keeper;
 }
 
 impl Setting for meta::Set {
@@ -102,20 +99,6 @@ impl Setting for meta::Set {
             _ => None,
         };
         meta::SettingAddress { setting_name: self.name(), setting_key_option }
-    }
-
-    fn keeper(&self) -> meta::Keeper {
-        match self {
-            meta::Set::NexusSocket(_)
-            | meta::Set::MetaNexusSocket(_)
-            | meta::Set::CallTimeout(_)
-            | meta::Set::OutputLimit(_)
-            | meta::Set::TextBudget(_)
-            | meta::Set::TranslatorFrameCapacity(_)
-            | meta::Set::TranslatorTransportTimeout(_)
-            | meta::Set::GitExecutable(_) => meta::Keeper::Translator,
-            _ => meta::Keeper::Nexus,
-        }
     }
 }
 
@@ -153,7 +136,7 @@ impl TranslatorLacking for [meta::Set] {
         ];
         required
             .into_iter()
-            .filter(|name| !self.iter().any(|set| set.keeper() == meta::Keeper::Translator && set.name() == *name))
+            .filter(|name| !self.iter().any(|set| set.name() == *name))
             .collect()
     }
 }

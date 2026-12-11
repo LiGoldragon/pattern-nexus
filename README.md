@@ -36,9 +36,10 @@ belief-meta '<meta datom>'
 ```
 
 `belief-pair` takes exactly one typed `Place` and runs the pair launcher
-every translator shares; its Nix package supplies the Nexus, the translator
-with its deployment (`crates/translator/deployment.datom`), the admission and
-the text budget. Each CLI takes its datom alone: its place is the one
+every translator shares; its Nix package supplies the Nexus with its
+deployment (`crates/translator/deployment.datom`, compiled into Signal by
+`belief-compile-deployment` when the package is built), the translator, the admission
+and the text budget. Each CLI takes its datom alone: its place is the one
 `$XDG_CONFIG_HOME/nexus/belief.datom` (`~/.config/nexus/belief.datom`) names,
 `{ <place-name> }`, resolved under `$XDG_RUNTIME_DIR/nexus/`. Socket names are
 `belief.sock`, `belief-meta.sock`, `belief-translator.sock`, and
@@ -53,8 +54,11 @@ matches kernel-observed PID and UID. Meta calls require the paired translator
 transport and the login the Nexus runs as. Configuration changes one field
 atomically: `None` is an authorized unconditional set; `Some(revision)` is
 compare-and-set. `Configured` returns the resulting coherent revision. At its
-first start the translator applies its deployment through the Nexus, from
-revision 0; a Nexus that already holds it is left as it is.
+first start, to a Matrix that holds nothing yet, the Nexus applies its
+deployment from revision 0, then its own two sockets, and stores the result
+before it binds a socket; a Matrix that exists holds the configuration, and
+the deployment is not applied to it. The translator keeps nothing: a setting
+an emission needs reaches it inside the emission.
 
 `emission.ethos` is the Nexus-to-translator effect contract, an `Emission`
 root: four emissions (Snapshot, Publish, InspectPublication, Clean), each

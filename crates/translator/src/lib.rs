@@ -1,22 +1,22 @@
-//! The Belief Nexus's translator: its own settings, followed from the
-//! Nexus's answers, and the external effects it does for the Nexus; the
-//! bodies it writes for the serving every translator shares
-//! (`translator-serving`); and its CLIs on the client end
-//! (`translator-client`).
+//! The Belief Nexus's translator: the settings an emission carries, checked
+//! whole, and the external effects it does for the Nexus; the bodies it
+//! writes for the serving every translator shares (`translator-serving`);
+//! its CLIs on the client end (`translator-client`); and the tool that
+//! compiles a deployment's text into the Signal file the Nexus reads at its
+//! first start (`belief-compile-deployment`). The translator keeps nothing.
 //!
 //! The kinds declared in `ethos/translator.ethos` are generated into
 //! `src/generated/translator.rs` by ethos-zero; the flake's check refuses a
 //! committed generation that differs from what the source generates.
 
-pub mod configuration;
+mod configuration;
 pub mod emission;
 #[rustfmt::skip]
 #[path = "generated/translator.rs"]
 pub mod generated;
 pub mod server;
 
-pub use configuration::{Following, SettingsReading, TranslatorConfiguration};
-pub use server::{BeliefReady, BeliefTranslator, Deploying};
+pub use server::BeliefTranslator;
 
 /// A deployment text read for the settings a place starts with.
 pub trait DeploymentReading {

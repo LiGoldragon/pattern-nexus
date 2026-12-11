@@ -4,10 +4,10 @@
   inputs = {
     base.url = "github:LiGoldragon/build-base";
     # The generator that regenerates the committed generations for their checks:
-    # 32.2.2, the last that reads these files' import syntax and the first with
-    # the Matrix root.
+    # 37.0.0, which reads the rooted imports of these files and has the Matrix
+    # root.
     ethos-zero = {
-      url = "github:LiGoldragon/ethos-zero/ba3825763f6987f414cc17f6550d506f095aaa63";
+      url = "github:LiGoldragon/ethos-zero/fef8ebab9597d9cb4c0ddd6c4a5d8d24dd488179";
       inputs.base.follows = "base";
     };
   };
@@ -54,14 +54,19 @@
             mkdir -p "$out/libexec"
             cp ${translatorBuild}/bin/belief-pair "$out/libexec/belief-pair"
           '';
-          # The settings a place starts with, which the translator applies
-          # through the Nexus at its first start: crates/translator/deployment.datom,
-          # its Git the one this flake builds with.
-          deployment = builtins.replaceStrings [ "@git@" ] [ "${pkgs.git}/bin/git" ] (
-            builtins.readFile ./crates/translator/deployment.datom
+          # The settings a place starts with, which the Nexus applies at its
+          # first start, to a Matrix that holds nothing yet:
+          # crates/translator/deployment.datom, its Git the one this flake builds
+          # with, compiled into Signal by belief-compile-deployment.
+          deployment = pkgs.writeText "belief-deployment.datom" (
+            builtins.replaceStrings [ "@git@" ] [ "${pkgs.git}/bin/git" ]
+              (builtins.readFile ./crates/translator/deployment.datom)
           );
-          deployedTranslator = pkgs.writeShellScript "belief-translator-deployed" ''
-            exec ${translator}/bin/belief-translator ${lib.escapeShellArg deployment}
+          deploymentSignal = pkgs.runCommand "belief-deployment.signal" { } ''
+            ${translatorBuild}/bin/belief-compile-deployment < ${deployment} > "$out"
+          '';
+          deployedNexus = pkgs.writeShellScript "belief-nexus-deployed" ''
+            exec ${nexus}/bin/belief-nexus ${deploymentSignal}
           '';
           # The pair launcher every translator shares: the place, the Nexus,
           # the translator, the admission (frame deadline, frame capacity,
@@ -69,8 +74,8 @@
           pair = pkgs.writeShellScriptBin "belief-pair" ''
             if [[ $# -ne 1 ]]; then echo "usage: belief-pair '<Place>'" >&2; exit 64; fi
             exec ${internal}/libexec/belief-pair "$1" \
-              ${nexus}/bin/belief-nexus \
-              ${deployedTranslator} \
+              ${deployedNexus} \
+              ${translator}/bin/belief-translator \
               70000 8388608 25 100000 64
           '';
           # Each CLI takes its datom alone; its place is the one
@@ -140,6 +145,7 @@
             pkgs.runCommand "belief-${name}-generated" {
               generator = ethos-zero.packages.${pkgs.stdenv.hostPlatform.system}.default;
               inherit declaration committed;
+              XDG_CONFIG_HOME = ./checks/configuration;
             } ''
               temporary="$(${pkgs.coreutils}/bin/mktemp -d)"
               "$generator/bin/ethos-zero" "Generate.{ [ «$declaration» ] «$temporary» }"
