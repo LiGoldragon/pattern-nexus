@@ -23,6 +23,7 @@ impl Contracted for crate::meta_call::Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PlaceNaming;
 
     #[test]
     fn the_two_call_contracts_greet_with_different_digests() {
@@ -34,7 +35,7 @@ mod tests {
 
     #[test]
     fn socket_names_stay_the_same_and_belief_names_its_matrix() {
-        let names = crate::socket_names();
+        let names = crate::BeliefNexus::socket_names();
         assert_eq!(names.public_nexus_socket.0, "belief.sock");
         assert_eq!(names.meta_nexus_socket.0, "belief-meta.sock");
         assert_eq!(names.public_translator_socket.0, "belief-translator.sock");
@@ -42,6 +43,6 @@ mod tests {
             names.meta_translator_socket.0,
             "belief-meta-translator.sock"
         );
-        assert_eq!(crate::memory_file().0, "belief.matrix");
+        assert_eq!(crate::BeliefNexus::memory_file().0, "belief.matrix");
     }
 }

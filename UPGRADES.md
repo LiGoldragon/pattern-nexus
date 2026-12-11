@@ -1,5 +1,9 @@
 # Upgrades
 
+## 1.4.2 to 1.4.3 — every function a trait method
+
+Every function in the five crates is now a method of a trait implemented on a type that holds data, and `fn main` is the only free one (guuc 112). Each inherent impl became one trait per concern, each named for what its type can do. On `Daemon` these are starting, answering, subscribing, observing, recovering and owner granting, with the rest private. Free functions moved to the type they act on, with a local trait where that type is foreign. A constructor of one value became `From` or `TryFrom` (`FileEmission`, `RepositoryIndex`, `GitDirectory`, `MemoryImage`, `TranslatorConfiguration`), and one of none became `Default` (`BeliefCore`, `Configuration`). Facts that were written twice are now written once. A setting's name, address and keeper, the unkeyed addresses and the eight settings the translator needs live in the wire crate (`Setting`, `Addressing`, `TranslatorLacking`), and the publication manifest lives in the emission crate (`Manifesting`). Flow's two trait laws join `checks.default` as `no-free-functions` and `no-inherent-methods` (`checks/*.sh`), over every `crates/*/src`. Behaviour, the wire and the Matrix format are unchanged. The Rust API changed: a caller imports the trait of a method it calls.
+
 ## 1.4.1 to 1.4.2 — publication refusals preserve their evidence
 
 Furnish and recovery now report the failed file operation and the evidence

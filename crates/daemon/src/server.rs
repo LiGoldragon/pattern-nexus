@@ -11,9 +11,10 @@
 //! the kernel's word that a main may have moved, and asks the actor to
 //! observe them once ([`crate::watch`]).
 
-use crate::watch::{RepositoryWatch, Watching};
+use crate::watch::{RepositoryWatch, WatchOpening, Watching};
 use crate::{
-    BeliefMatrix, Daemon, DaemonBootstrap, EmissionPort, Event, Frame, PublicCall, Subscription,
+    Answering, BeliefMatrix, Daemon, DaemonBootstrap, EmissionPort, Event, FileStarting, Frame, OwnerGranting,
+    PublicCall, RepositoryObserving, Subscribing, Subscription,
 };
 use belief_nexus_wire::{meta_call, public_call, BeliefNexus, ValidAdmission};
 use emission_belief_nexus as emission;
@@ -40,8 +41,14 @@ pub struct SocketEmission {
     admission: ValidAdmission,
 }
 
-impl SocketEmission {
-    pub fn new(paths: &SocketPaths, admission: ValidAdmission) -> Self {
+/// An emission lane opened over the Nexus's sockets.
+pub trait EmissionOpening {
+    /// The lane to the paired translator's socket, under the bootstrap's admission.
+    fn new(paths: &SocketPaths, admission: ValidAdmission) -> Self;
+}
+
+impl EmissionOpening for SocketEmission {
+    fn new(paths: &SocketPaths, admission: ValidAdmission) -> Self {
         Self {
             lane: EmissionLane::from(paths.translator.clone()),
             admission,
@@ -119,7 +126,17 @@ pub struct Belief {
     watch: Arc<RepositoryWatch>,
 }
 
-impl Belief {
+/// An actor that finds the owner a public connection acts as.
+trait OwnerFinding {
+    /// The owner the caller is admitted as under the authority, if it is admitted.
+    fn owner(
+        &self,
+        authority: PublicAuthority,
+        caller: &translator::Caller,
+    ) -> Option<wire::Owner>;
+}
+
+impl OwnerFinding for Belief {
     fn owner(
         &self,
         authority: PublicAuthority,
@@ -132,9 +149,39 @@ impl Belief {
     }
 }
 
-#[kameo::messages]
-impl Belief {
+/// An actor that answers the messages the serving sends it.
+trait MessageAnswering {
     /// Answers one public input other than Subscribe for its owner.
+    fn attempt(
+        &mut self,
+        authority: PublicAuthority,
+        call: PublicCall,
+    ) -> Result<wire::Output, Infallible>;
+
+    /// Opens a subscription for its owner, with the announcements of every
+    /// event recorded from now on.
+    fn open_subscription(
+        &mut self,
+        authority: PublicAuthority,
+        call: PublicCall,
+    ) -> Result<OpenedSubscription, Infallible>;
+
+    /// The events recorded for a subscription since it last drained, or
+    /// `None` once it is closed.
+    fn drain_events(&mut self, id: i64) -> Result<Option<Vec<Event>>, Infallible>;
+
+    /// A subscription's stream was dropped.
+    fn release_subscription(&mut self, id: i64);
+
+    /// Answers one meta exchange.
+    fn answer_meta(&mut self, input: meta_call::Input) -> Result<meta_call::Output, Infallible>;
+
+    /// Observes every registered repository once: a main may have moved.
+    fn observe_repositories(&mut self);
+}
+
+#[kameo::messages]
+impl MessageAnswering for Belief {
     #[message]
     fn attempt(
         &mut self,
@@ -153,8 +200,6 @@ impl Belief {
         Ok(output)
     }
 
-    /// Opens a subscription for its owner, with the announcements of every
-    /// event recorded from now on.
     #[message]
     fn open_subscription(
         &mut self,
@@ -174,20 +219,16 @@ impl Belief {
         }))
     }
 
-    /// The events recorded for a subscription since it last drained, or
-    /// `None` once it is closed.
     #[message]
     fn drain_events(&mut self, id: i64) -> Result<Option<Vec<Event>>, Infallible> {
         Ok(self.daemon.drain(id))
     }
 
-    /// A subscription's stream was dropped.
     #[message]
     fn release_subscription(&mut self, id: i64) {
         self.daemon.unsubscribe(id);
     }
 
-    /// Answers one meta exchange.
     #[message]
     fn answer_meta(&mut self, input: meta_call::Input) -> Result<meta_call::Output, Infallible> {
         Ok(tokio::task::block_in_place(|| {
@@ -195,7 +236,6 @@ impl Belief {
         }))
     }
 
-    /// Observes every registered repository once: a main may have moved.
     #[message]
     fn observe_repositories(&mut self) {
         tokio::task::block_in_place(|| {
@@ -220,39 +260,50 @@ impl Drop for SubscriptionLease {
     }
 }
 
-/// The stream of one subscription: its opening frame, then each event
-/// recorded for it, drained when an event is announced.
-fn subscription_stream(
-    belief: kameo::actor::ActorRef<Belief>,
-    subscription: Subscription,
-    announced: tokio::sync::watch::Receiver<i64>,
-) -> signal::Stream<wire::Workspaces, wire::Furnishing> {
-    use futures_util::StreamExt;
-    let lease = SubscriptionLease {
-        belief,
-        id: subscription.id,
-    };
-    let opened = futures_util::stream::once(std::future::ready(subscription.initial.frame));
-    let changes = futures_util::stream::unfold(
-        (lease, announced, std::collections::VecDeque::<Frame>::new()),
-        |(lease, mut announced, mut pending)| async move {
-            loop {
-                if let Some(frame) = pending.pop_front() {
-                    return Some((frame, (lease, announced, pending)));
+/// A subscription opened, to be streamed to its owner.
+trait SubscriptionStreaming {
+    /// The stream of one subscription: its opening frame, then each event
+    /// recorded for it, drained when an event is announced.
+    fn stream(
+        self,
+        belief: kameo::actor::ActorRef<Belief>,
+        announced: tokio::sync::watch::Receiver<i64>,
+    ) -> signal::Stream<wire::Workspaces, wire::Furnishing>;
+}
+
+impl SubscriptionStreaming for Subscription {
+    fn stream(
+        self,
+        belief: kameo::actor::ActorRef<Belief>,
+        announced: tokio::sync::watch::Receiver<i64>,
+    ) -> signal::Stream<wire::Workspaces, wire::Furnishing> {
+        use futures_util::StreamExt;
+        let lease = SubscriptionLease {
+            belief,
+            id: self.id,
+        };
+        let opened = futures_util::stream::once(std::future::ready(self.initial.frame));
+        let changes = futures_util::stream::unfold(
+            (lease, announced, std::collections::VecDeque::<Frame>::new()),
+            |(lease, mut announced, mut pending)| async move {
+                loop {
+                    if let Some(frame) = pending.pop_front() {
+                        return Some((frame, (lease, announced, pending)));
+                    }
+                    announced.changed().await.ok()?;
+                    let events = lease
+                        .belief
+                        .ask(DrainEvents { id: lease.id })
+                        .await
+                        .ok()??;
+                    pending.extend(events.into_iter().map(|event| event.frame));
                 }
-                announced.changed().await.ok()?;
-                let events = lease
-                    .belief
-                    .ask(DrainEvents { id: lease.id })
-                    .await
-                    .ok()??;
-                pending.extend(events.into_iter().map(|event| event.frame));
-            }
-        },
-    );
-    let frames: std::pin::Pin<Box<dyn futures_util::Stream<Item = Frame> + Send>> =
-        Box::pin(opened.chain(changes));
-    signal::Stream::from(frames)
+            },
+        );
+        let frames: std::pin::Pin<Box<dyn futures_util::Stream<Item = Frame> + Send>> =
+            Box::pin(opened.chain(changes));
+        signal::Stream::from(frames)
+    }
 }
 
 /// The public socket's bodies: every exchange is a Call carrying its Caller,
@@ -264,9 +315,14 @@ pub struct Dispatcher {
     transport: Arc<Transport>,
 }
 
-impl Dispatcher {
+/// A dispatcher whose actor can end under it.
+trait Ending {
     /// The actor ended, and no answer can be given: the Nexus ends, and its
     /// pair with it.
+    fn ended(error: impl std::fmt::Display) -> !;
+}
+
+impl Ending for Dispatcher {
     fn ended(error: impl std::fmt::Display) -> ! {
         eprintln!("Belief Nexus actor ended: {error}");
         std::process::exit(1)
@@ -328,11 +384,9 @@ impl PublicServing for Dispatcher {
                 .ask(OpenSubscription { authority, call })
                 .blocking_send()
             {
-                Ok(Ok((subscription, announced))) => Reply::Subscribed(subscription_stream(
-                    self.belief.clone(),
-                    subscription,
-                    announced,
-                )),
+                Ok(Ok((subscription, announced))) => {
+                    Reply::Subscribed(subscription.stream(self.belief.clone(), announced))
+                }
                 Ok(Err(refusal)) => Reply::Once(refusal),
                 Err(error) => Self::ended(error),
             }
@@ -389,89 +443,103 @@ impl MetaAnswering for MetaDispatcher {
     }
 }
 
-/// Belief's own watch on its repositories: each time a main may have moved,
-/// every registered repository is observed once.
-fn follow(watch: Arc<RepositoryWatch>, belief: kameo::actor::ActorRef<Belief>) {
-    while watch.wait() {
-        if belief.ask(ObserveRepositories).blocking_send().is_err() {
-            return;
+/// Belief's own watch on its repositories.
+trait Following {
+    /// Each time a main may have moved, every registered repository is
+    /// observed once.
+    fn follow(&self, belief: kameo::actor::ActorRef<Belief>);
+}
+
+impl Following for RepositoryWatch {
+    fn follow(&self, belief: kameo::actor::ActorRef<Belief>) {
+        while self.wait() {
+            if belief.ask(ObserveRepositories).blocking_send().is_err() {
+                return;
+            }
         }
     }
 }
 
-/// Starts the Nexus its bootstrap names and serves it until a listener fails
-/// for good: the state is restored first, from the memory file in the
-/// prepared place, then both sockets are bound; each socket is accepted on a
-/// thread of its own and every connection served on the runtime, and the
-/// watch on the registered repositories waits on a thread of its own.
-pub fn run(bootstrap: NexusBootstrap) -> Result<(), Box<dyn std::error::Error>> {
-    let admission = ValidAdmission::try_from(&bootstrap.admission)
-        .map_err(|message| format!("invalid bootstrap admission: {message}"))?;
-    let paths = SocketPaths::from(&bootstrap.place);
-    let daemon = Daemon::start_file(
-        DaemonBootstrap {
-            nexus: bootstrap.clone(),
-        },
-        SocketEmission::new(&paths, admission),
-    )
-    .map_err(|error| format!("bootstrap: {error:?}"))?;
-    let listeners = Arc::new(Listeners::<BeliefNexus>::bind(
-        &bootstrap.place,
-        admission,
-        bootstrap.peer_identity,
-    )?);
-    listeners.publish_public(listeners.stage_public()?);
+/// A Nexus bootstrap that can be run.
+pub trait NexusRunning {
+    /// Starts the Nexus its bootstrap names and serves it until a listener fails
+    /// for good: the state is restored first, from the memory file in the
+    /// prepared place, then both sockets are bound; each socket is accepted on a
+    /// thread of its own and every connection served on the runtime, and the
+    /// watch on the registered repositories waits on a thread of its own.
+    fn run(self) -> Result<(), Box<dyn std::error::Error>>;
+}
 
-    let watch = Arc::new(RepositoryWatch::new()?);
-    for repository in daemon.registered_repositories() {
-        watch.watch(&repository);
-    }
+impl NexusRunning for NexusBootstrap {
+    fn run(self) -> Result<(), Box<dyn std::error::Error>> {
+        let admission = ValidAdmission::try_from(&self.admission)
+            .map_err(|message| format!("invalid bootstrap admission: {message}"))?;
+        let paths = SocketPaths::from(&self.place);
+        let daemon = Daemon::start_file(
+            DaemonBootstrap {
+                nexus: self.clone(),
+            },
+            SocketEmission::new(&paths, admission),
+        )
+        .map_err(|error| format!("bootstrap: {error:?}"))?;
+        let listeners = Arc::new(Listeners::<BeliefNexus>::bind(
+            &self.place,
+            admission,
+            self.peer_identity,
+        )?);
+        listeners.publish_public(listeners.stage_public()?);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let belief = {
-        use kameo::actor::Spawn;
-        let _entered = runtime.enter();
-        Belief::spawn_with_mailbox(Belief { daemon, watch: Arc::clone(&watch) }, kameo::mailbox::unbounded())
-    };
-
-    let meta = Arc::clone(&listeners);
-    let meta_answering = Arc::new(MetaDispatcher {
-        belief: belief.clone(),
-    });
-    let meta_runtime = runtime.handle().clone();
-    std::thread::spawn(move || loop {
-        match meta.accept_meta() {
-            Ok(stream) => {
-                meta_runtime.spawn(MetaConnection::serve(
-                    stream,
-                    Arc::clone(&meta_answering),
-                    meta.admission(),
-                ));
-            }
-            Err(error) => {
-                eprintln!("Belief Nexus meta listener failed permanently: {error}");
-                std::process::exit(1);
-            }
+        let watch = Arc::new(RepositoryWatch::new()?);
+        for repository in daemon.registered_repositories() {
+            watch.watch(&repository);
         }
-    });
-    let followed = belief.clone();
-    std::thread::spawn(move || follow(watch, followed));
 
-    let dispatcher = Dispatcher {
-        belief,
-        transport: Arc::new(Transport { admission }),
-    };
-    loop {
-        let accepted = listeners
-            .accept_public(&Admitting)
-            .map_err(|error| format!("Belief Nexus public listener failed permanently: {error}"))?;
-        runtime.spawn(PublicConnection::serve(
-            accepted.stream,
-            accepted.authority,
-            dispatcher.clone(),
-            Arc::clone(&dispatcher.transport),
-        ));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let belief = {
+            use kameo::actor::Spawn;
+            let _entered = runtime.enter();
+            Belief::spawn_with_mailbox(Belief { daemon, watch: Arc::clone(&watch) }, kameo::mailbox::unbounded())
+        };
+
+        let meta = Arc::clone(&listeners);
+        let meta_answering = Arc::new(MetaDispatcher {
+            belief: belief.clone(),
+        });
+        let meta_runtime = runtime.handle().clone();
+        std::thread::spawn(move || loop {
+            match meta.accept_meta() {
+                Ok(stream) => {
+                    meta_runtime.spawn(MetaConnection::serve(
+                        stream,
+                        Arc::clone(&meta_answering),
+                        meta.admission(),
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("Belief Nexus meta listener failed permanently: {error}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        let followed = belief.clone();
+        std::thread::spawn(move || watch.follow(followed));
+
+        let dispatcher = Dispatcher {
+            belief,
+            transport: Arc::new(Transport { admission }),
+        };
+        loop {
+            let accepted = listeners
+                .accept_public(&Admitting)
+                .map_err(|error| format!("Belief Nexus public listener failed permanently: {error}"))?;
+            runtime.spawn(PublicConnection::serve(
+                accepted.stream,
+                accepted.authority,
+                dispatcher.clone(),
+                Arc::clone(&dispatcher.transport),
+            ));
+        }
     }
 }

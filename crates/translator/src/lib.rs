@@ -15,19 +15,26 @@ pub mod emission;
 pub mod generated;
 pub mod server;
 
-pub use configuration::TranslatorConfiguration;
-pub use server::{BeliefReady, BeliefTranslator};
+pub use configuration::{Following, SettingsReading, TranslatorConfiguration};
+pub use server::{BeliefReady, BeliefTranslator, Deploying};
 
-/// The settings a place starts with, as its deployment names them: one
-/// datom, a vector of the meta contract's `Set`, read whole within Signal's
-/// own bounds.
-pub fn deployment_sets(text: &str) -> Result<Vec<meta_signal_belief_nexus::Set>, String> {
-    use translator_serving::Budgeting;
-    shared_translator::decode::<Vec<meta_signal_belief_nexus::Set>>(
-        text,
-        &mut translator_serving::ValidTextBudget::MAXIMUM.budget(),
-    )
-    .map_err(|error| format!("{error:?}"))
+/// A deployment text read for the settings a place starts with.
+pub trait DeploymentReading {
+    /// The settings the place starts with, as its deployment names them: one
+    /// datom, a vector of the meta contract's `Set`, read whole within
+    /// Signal's own bounds.
+    fn deployment_sets(&self) -> Result<Vec<meta_signal_belief_nexus::Set>, String>;
+}
+
+impl DeploymentReading for str {
+    fn deployment_sets(&self) -> Result<Vec<meta_signal_belief_nexus::Set>, String> {
+        use translator_serving::Budgeting;
+        shared_translator::decode::<Vec<meta_signal_belief_nexus::Set>>(
+            self,
+            &mut translator_serving::ValidTextBudget::MAXIMUM.budget(),
+        )
+        .map_err(|error| format!("{error:?}"))
+    }
 }
 
 #[cfg(test)]
@@ -38,7 +45,7 @@ mod tests {
 
     #[test]
     fn the_deployment_names_eighteen_settings_each_once() {
-        let sets = deployment_sets(include_str!("../deployment.datom")).expect("the deployment reads");
+        let sets = include_str!("../deployment.datom").deployment_sets().expect("the deployment reads");
         assert_eq!(sets.len(), 18, "{sets:?}");
         assert_eq!(sets[0], meta::Set::SubscriberCapacity(64));
         assert!(sets.contains(&meta::Set::PlacementDefault(meta::PlacementDefault {
@@ -59,7 +66,7 @@ mod tests {
 
     #[test]
     fn a_deployment_that_is_not_a_vector_of_settings_is_refused() {
-        assert!(deployment_sets("SubscriberCapacity.64").is_err());
-        assert!(deployment_sets("[ NotASetting.1 ]").is_err());
+        assert!("SubscriberCapacity.64".deployment_sets().is_err());
+        assert!("[ NotASetting.1 ]".deployment_sets().is_err());
     }
 }

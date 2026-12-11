@@ -33,8 +33,8 @@ pub trait Placed {
     fn placed(&self, name: &ModuleName) -> String;
 }
 
-impl<'a> ModuleText<'a> {
-    pub fn read(content: &'a str) -> Self {
+impl<'a> From<&'a str> for ModuleText<'a> {
+    fn from(content: &'a str) -> Self {
         let Some(rest) = content.strip_prefix(FRONT_MATTER_FENCE).and_then(|rest| {
             rest.strip_prefix("\r\n")
                 .or_else(|| rest.strip_prefix('\n'))
@@ -59,8 +59,16 @@ impl<'a> ModuleText<'a> {
             body: content,
         }
     }
+}
 
-    pub fn body(&self) -> &'a str {
+/// A module's body, as the module text holds it.
+pub trait Bodied<'a> {
+    /// The body after the front matter.
+    fn body(&self) -> &'a str;
+}
+
+impl<'a> Bodied<'a> for ModuleText<'a> {
+    fn body(&self) -> &'a str {
         self.body
     }
 }
@@ -175,7 +183,16 @@ struct Fence {
     length: usize,
 }
 
-impl Fence {
+/// A fence of code that opens and closes.
+trait Fencing: Sized {
+    /// The fence a line of content opens, if it opens one.
+    fn opening(content: &str) -> Option<Self>;
+
+    /// Whether a line of content closes the fence.
+    fn closes(&self, content: &str) -> bool;
+}
+
+impl Fencing for Fence {
     fn opening(content: &str) -> Option<Self> {
         let character = *content.as_bytes().first()?;
         if !matches!(character, b'`' | b'~') {
@@ -209,8 +226,19 @@ enum BodyLine<'a> {
     Other(&'a str),
 }
 
-impl<'a> BodyLine<'a> {
+/// A line of a module's body read for its heading.
+trait Headed<'a>: Sized {
     /// A line outside fenced code, its indent at most three spaces.
+    fn read(line: &'a str, indent: usize) -> Self;
+
+    /// The level of the heading the line is, if it is one.
+    fn level(&self) -> Option<usize>;
+
+    /// The line with its heading pushed down by this many levels.
+    fn pushed(self, deeper: usize) -> String;
+}
+
+impl<'a> Headed<'a> for BodyLine<'a> {
     fn read(line: &'a str, indent: usize) -> Self {
         let (indent, content) = line.split_at(indent);
         let level = content.bytes().take_while(|byte| *byte == b'#').count();
@@ -264,7 +292,7 @@ mod tests {
 
     #[test]
     fn a_module_stands_under_its_name_and_description_without_its_front_matter() {
-        let text = ModuleText::read(
+        let text = ModuleText::from(
             "---\ndescription: The Pattern Nexus.\nplacement: system\n---\n\n# The Pattern Nexus\n\nIt holds.\n\n## Signal\n\n```sh\n# a comment\n```\n",
         );
         assert_eq!(
@@ -276,12 +304,12 @@ mod tests {
 
     #[test]
     fn a_module_without_front_matter_or_description_keeps_its_body() {
-        let text = ModuleText::read("### Deep\nBody");
+        let text = ModuleText::from("### Deep\nBody");
         assert_eq!(
             text.placed(&name()),
             "# { Vision belief-nexus 0 }\n\n### Deep\nBody\n"
         );
-        let empty = ModuleText::read("---\ndescription:\n---\nBody\n");
+        let empty = ModuleText::from("---\ndescription:\n---\nBody\n");
         assert_eq!(
             empty.placed(&name()),
             "# { Vision belief-nexus 0 }\n\nBody\n"
@@ -291,13 +319,13 @@ mod tests {
     #[test]
     fn quoted_and_block_descriptions_are_read_as_one_line() {
         assert_eq!(
-            ModuleText::read("---\ndescription: 'It''s one.'\n---\n")
+            ModuleText::from("---\ndescription: 'It''s one.'\n---\n")
                 .description()
                 .as_deref(),
             Some("It's one.")
         );
         assert_eq!(
-            ModuleText::read("---\ndescription: >-\n  Two\n  lines.\nplacement: system\n---\n")
+            ModuleText::from("---\ndescription: >-\n  Two\n  lines.\nplacement: system\n---\n")
                 .description()
                 .as_deref(),
             Some("Two lines.")
@@ -306,7 +334,7 @@ mod tests {
 
     #[test]
     fn an_unclosed_front_matter_is_body() {
-        let text = ModuleText::read("---\nplacement: system\nNo closing fence.\n");
+        let text = ModuleText::from("---\nplacement: system\nNo closing fence.\n");
         assert!(text.values("placement").is_empty());
         assert_eq!(text.body(), "---\nplacement: system\nNo closing fence.\n");
     }

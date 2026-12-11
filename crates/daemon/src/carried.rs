@@ -6,6 +6,7 @@
 //! (`Emittable` in `emission-belief-nexus`); this is the Nexus's end of the
 //! same emissions.
 
+use crate::{ConfigurationReporting, Daemon, EmissionPort, MemoryStore};
 use emission_belief_nexus as emission;
 use emission_belief_nexus::Emitted;
 use nexus_exchange::LaneFailure;
@@ -132,5 +133,31 @@ impl Carried for emission::CleanupRequest {
             file_operation: wire::FileOperation::Cleaning,
             file_evidence: wire::FileEvidence::Translator(unanswered.diagnostic()),
         })
+    }
+}
+
+/// A Daemon that carries its emissions to its translator.
+pub(crate) trait EffectEmitting {
+    /// One emission carried to the translator under the configuration as it
+    /// stands, answered by its own outcome, or by its refusal when the
+    /// translator did not answer it under that configuration.
+    fn emit_effect<Effect: Carried>(&mut self, effect: Effect) -> Effect::Outcome;
+}
+
+impl<E: EmissionPort, M: MemoryStore> EffectEmitting for Daemon<E, M> {
+    fn emit_effect<Effect: Carried>(&mut self, effect: Effect) -> Effect::Outcome {
+        let revision = self.memory.configuration.configuration_revision;
+        let attempt = emission::EmissionAttempt {
+            configuration_revision: revision,
+            translator_configuration: self.memory.configuration.translator_configuration(),
+            emission: effect.clone().carried(),
+        };
+        match self.effects.emit(attempt) {
+            emission::EmissionAnswer::Attempted(attempted) if attempted.configuration_revision == revision => {
+                Effect::answered(attempted.outcome).unwrap_or_else(|| effect.unanswered(Unanswered::OtherOutcome))
+            }
+            emission::EmissionAnswer::Attempted(_) => effect.unanswered(Unanswered::OtherRevision),
+            emission::EmissionAnswer::LaneFailed(failure) => effect.unanswered(Unanswered::LaneFailed(failure)),
+        }
     }
 }

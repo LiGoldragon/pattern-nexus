@@ -16,7 +16,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use belief_nexus_wire::{meta_call, public_call, BeliefNexus, ValidAdmission};
+use belief_nexus_wire::{meta_call, public_call, BeliefNexus, Setting as _, ValidAdmission};
 use emission_belief_nexus as emission;
 use meta_signal_belief_nexus as meta;
 use nexus_exchange::SocketPaths;
@@ -30,7 +30,7 @@ use translator_serving::{
     TextBudgeting, Translator, TranslatorBootstrap, TranslatorError, ValidTextBudget,
 };
 
-use crate::configuration::{keeper, TranslatorConfiguration};
+use crate::configuration::{Following as _, SettingsReading as _, TranslatorConfiguration};
 use crate::emission::Attempting;
 
 /// The translator of one place: its settings as the Nexus answers them, and
@@ -86,7 +86,23 @@ impl TryFrom<&TranslatorBootstrap> for BeliefTranslator {
     }
 }
 
-impl BeliefTranslator {
+/// A translator's own values: its settings, its socket paths, its frame
+/// capacity and the caller it is.
+trait Holding {
+    /// The settings, locked.
+    fn settings(&self) -> MutexGuard<'_, Settings>;
+
+    /// The paths of the sockets of the place.
+    fn paths(&self) -> SocketPaths<BeliefNexus>;
+
+    /// The frame capacity the admission sets.
+    fn capacity(&self) -> FrameCapacity;
+
+    /// The translator itself as the caller of the calls it makes of its own.
+    fn own_caller() -> Caller;
+}
+
+impl Holding for BeliefTranslator {
     fn settings(&self) -> MutexGuard<'_, Settings> {
         self.shared
             .settings
@@ -102,14 +118,28 @@ impl BeliefTranslator {
         FrameCapacity::from(self.shared.admission.frame_capacity)
     }
 
-    /// The translator itself as the caller of the calls it makes of its own.
     fn own_caller() -> Caller {
         Caller {
             user_id: UserId(i64::from(nix::unistd::getuid().as_raw())),
             process_id: ProcessId(i64::from(std::process::id())),
         }
     }
+}
 
+/// A translator's calls of the Nexus's meta socket and what it follows from them.
+trait MetaExchanging {
+    /// One call of the Nexus's meta socket, its one answer within one
+    /// admission deadline.
+    fn meta_exchange(&self, input: meta_call::Input) -> Result<meta_call::Output, TranslatorError>;
+
+    /// Takes the Nexus's snapshot of the translator's settings.
+    fn restore(&self) -> Result<meta::ConfigurationRevision, TranslatorError>;
+
+    /// Follows a Configured answer, taking the Nexus's snapshot when it skips a revision.
+    fn followed(&self, configured: &meta::ConfiguredState) -> bool;
+}
+
+impl MetaExchanging for BeliefTranslator {
     /// One call of the Nexus's meta socket, its one answer within one
     /// admission deadline.
     fn meta_exchange(&self, input: meta_call::Input) -> Result<meta_call::Output, TranslatorError> {
@@ -153,7 +183,7 @@ impl BeliefTranslator {
     /// stand at its revision after; it is refused `Unavailable` when they
     /// cannot.
     fn followed(&self, configured: &meta::ConfiguredState) -> bool {
-        if configured.keeper != keeper(&configured.set) {
+        if configured.keeper != configured.set.keeper() {
             let _ = self.restore();
             return false;
         }
@@ -163,7 +193,16 @@ impl BeliefTranslator {
         self.restore()
             .is_ok_and(|revision| revision.0 >= configured.configuration_revision.0)
     }
+}
 
+/// A translator applying its deployment.
+pub trait Deploying {
+    /// Applies the deployment: the settings the place starts with, then the
+    /// paired Nexus's sockets, each a Configure conditional on the revision before it.
+    fn deploy(&self, sets: Vec<meta::Set>) -> Result<(), TranslatorError>;
+}
+
+impl Deploying for BeliefTranslator {
     /// Applies the deployment: the settings the place starts with, then the
     /// paired Nexus's sockets, each a Configure conditional on
     /// the revision before it, from revision 0. The first the Nexus already
@@ -171,7 +210,7 @@ impl BeliefTranslator {
     /// The translator's settings are first restored from the Nexus, tried
     /// again while its meta socket is not yet answering, within the
     /// admission deadline. The meta lane waits until this is done.
-    pub fn deploy(&self, mut sets: Vec<meta::Set>) -> Result<(), TranslatorError> {
+    fn deploy(&self, mut sets: Vec<meta::Set>) -> Result<(), TranslatorError> {
         let deadline = Instant::now() + self.shared.admission.deadline;
         loop {
             match self.restore() {

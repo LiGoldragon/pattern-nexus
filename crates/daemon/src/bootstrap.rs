@@ -30,13 +30,33 @@ pub trait Owning {
     fn owner(&self) -> wire::Owner;
 }
 
-fn normalized_absolute(value: &str) -> bool {
-    value.starts_with('/')
-        && !value.contains('\0')
-        && (value == "/"
-            || value[1..]
-                .split('/')
-                .all(|segment| !segment.is_empty() && segment != "." && segment != ".."))
+/// A bootstrap that names the user its process runs as.
+pub trait RunningUser {
+    /// The effective user the daemon runs as, which a bootstrap owner must be.
+    fn effective_user() -> i64;
+}
+
+impl RunningUser for NexusBootstrap {
+    fn effective_user() -> i64 {
+        i64::from(nix::unistd::Uid::effective().as_raw())
+    }
+}
+
+/// A path written out in full.
+trait Normalizing {
+    /// Whether the text is an absolute path with no empty, `.` or `..` segment.
+    fn normalized_absolute(&self) -> bool;
+}
+
+impl Normalizing for str {
+    fn normalized_absolute(&self) -> bool {
+        self.starts_with('/')
+            && !self.contains('\0')
+            && (self == "/"
+                || self[1..]
+                    .split('/')
+                    .all(|segment| !segment.is_empty() && segment != "." && segment != ".."))
+    }
 }
 
 impl Validating for NexusBootstrap {
@@ -49,7 +69,7 @@ impl Validating for NexusBootstrap {
             if !std::path::Path::new(path).is_absolute() {
                 return Err(BootstrapRefusal::RelativePlace(path.clone()));
             }
-            if !normalized_absolute(path) {
+            if !path.normalized_absolute() {
                 return Err(BootstrapRefusal::UnnormalizedPlace(path.clone()));
             }
         }

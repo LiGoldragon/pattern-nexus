@@ -5,12 +5,17 @@
 //! repeat-identifiable subscriptions. Its sockets are served by the serving
 //! every Nexus shares (`nexus-serving`), in [`server`].
 
-use belief_nexus_core::{BeliefCore, PublicationContext, RecoveryOutcome, ResolveError, SnapshotChange};
+use belief_nexus_core::{
+    BeliefCore, ModuleResolving, PublicationContext, RecoveryOutcome, ResolveError, SnapshotChange, SourceObserving,
+    WorkspaceFurnishing, WorkspaceRetrying,
+};
 pub use belief_nexus_wire::meta_call::Call_Data as MetaCall;
 pub use belief_nexus_wire::public_call::Call_Data as PublicCall;
 use belief_nexus_wire::meta_call;
+use belief_nexus_wire::{Addressing, PlaceNaming, Setting, TranslatorLacking};
 use nexus_serving::NexusBootstrap;
-use carried::{Carried, Unanswered};
+use bootstrap::RunningUser;
+use carried::EffectEmitting;
 use emission_belief_nexus as emission;
 use emission_belief_nexus::ReportingFileFailure as _;
 use meta_signal_belief_nexus as meta;
@@ -40,185 +45,206 @@ pub struct DaemonBootstrap {
     pub nexus: NexusBootstrap,
 }
 
-fn rebuild_core(memory: &MemoryImage) -> Result<BeliefCore, ()> {
-    let mut core = BeliefCore::new();
-    for repository in &memory.repositories {
-        core.observe(repository.source_snapshot.clone().into())
-            .map_err(|_| ())?;
-    }
-    for workspace in &memory.workspaces {
-        if let Some(successful) = &workspace.furnished_workspace_option {
-            if !core.restore_furnished(
-                workspace.furnish_request.clone(),
-                successful.clone(),
-                workspace
-                    .repository_state_vector
-                    .iter()
-                    .map(|state| (state.repository.clone(), state.source_revision.clone()))
-                    .collect(),
-            ) {
-                return Err(());
-            }
-        }
-        if let Some(pending) = &workspace.publication_option {
-            let defaults = workspace.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
-            let plan = core
-                .prepare_furnish_with_defaults(workspace.furnish_request.clone(), &defaults)
+/// A memory image the core is rebuilt from.
+trait CoreRebuilding {
+    /// The core that has observed every source and recovered every workspace the image holds, or `Err` where the image does not make one.
+    fn rebuild_core(&self) -> Result<BeliefCore, ()>;
+}
+
+impl CoreRebuilding for MemoryImage {
+    fn rebuild_core(&self) -> Result<BeliefCore, ()> {
+        let mut core = BeliefCore::default();
+        for repository in &self.repositories {
+            core.observe(repository.source_snapshot.clone().into())
                 .map_err(|_| ())?;
-            let context = PublicationContext {
-                owner: workspace.owner.clone(),
-                configuration_revision: workspace.configuration_revision,
-                layout: workspace.layout.clone(),
-                retention_policy: workspace.retention_policy.clone(),
-            };
-            if &core.begin_publication(&plan, context).map_err(|_| ())? != pending {
+        }
+        for workspace in &self.workspaces {
+            if let Some(successful) = &workspace.furnished_workspace_option {
+                if !core.restore_furnished(
+                    workspace.furnish_request.clone(),
+                    successful.clone(),
+                    workspace
+                        .repository_state_vector
+                        .iter()
+                        .map(|state| (state.repository.clone(), state.source_revision.clone()))
+                        .collect(),
+                ) {
+                    return Err(());
+                }
+            }
+            if let Some(pending) = &workspace.publication_option {
+                let defaults = workspace.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
+                let plan = core
+                    .prepare_furnish_with_defaults(workspace.furnish_request.clone(), &defaults)
+                    .map_err(|_| ())?;
+                let context = PublicationContext {
+                    owner: workspace.owner.clone(),
+                    configuration_revision: workspace.configuration_revision,
+                    layout: workspace.layout.clone(),
+                    retention_policy: workspace.retention_policy.clone(),
+                };
+                if &core.begin_publication(&plan, context).map_err(|_| ())? != pending {
+                    return Err(());
+                }
+            } else if workspace.furnished_workspace_option.is_none() {
                 return Err(());
             }
-        } else if workspace.furnished_workspace_option.is_none() {
-            return Err(());
         }
-    }
-    Ok(core)
-}
-
-fn validate_bootstrap(value: &NexusBootstrap) -> Result<(), BootstrapError> {
-    belief_nexus_wire::ValidAdmission::try_from(&value.admission)
-        .map_err(|_| BootstrapError::InvalidAdmission)?;
-    Ok(())
-}
-
-fn peer_owner(peers: &wire::PeerList, caller: &translator::Caller) -> Option<wire::Owner> {
-    peers.0.iter().find(|peer| peer.peer_identity.user_id == caller.user_id && peer.peer_identity.process_id == caller.process_id)
-        .map(|peer| wire::Owner::Peer(peer.peer_id.clone()))
-}
-
-fn same_owner(first: &wire::Owner, second: &wire::Owner) -> bool {
-    first == second
-}
-
-fn setting_address(set: &meta::Set) -> meta::SettingAddress {
-    let setting_key_option = match set {
-        meta::Set::HarnessLayout(value) => Some(meta::SettingKey::Harness(value.harness.clone())),
-        meta::Set::PlacementDefault(value) => Some(meta::SettingKey::Kind(value.kind.clone())),
-        _ => None,
-    };
-    meta::SettingAddress { setting_name: setting_name(set), setting_key_option }
-}
-
-fn unkeyed_addresses(names: Vec<meta::SettingName>) -> Vec<meta::SettingAddress> {
-    names.into_iter().map(|setting_name| meta::SettingAddress { setting_name, setting_key_option: None }).collect()
-}
-
-fn setting_name(set: &meta::Set) -> meta::SettingName {
-    match set {
-        meta::Set::SubscriberCapacity(_) => meta::SettingName::SubscriberCapacity,
-        meta::Set::Peer(_) | meta::Set::RemovePeer(_) => meta::SettingName::OrdinaryPeers,
-        meta::Set::MetaPeers(_) => meta::SettingName::MetaPeers,
-        meta::Set::HarnessLayout(_) => meta::SettingName::HarnessLayouts,
-        meta::Set::PlacementDefault(_) => meta::SettingName::PlacementDefaults,
-        meta::Set::GenerationRetention(_) => meta::SettingName::GenerationRetention,
-        meta::Set::NexusFrameCapacity(_) => meta::SettingName::NexusFrameCapacity,
-        meta::Set::NexusTransportTimeout(_) => meta::SettingName::NexusTransportTimeout,
-        meta::Set::NexusSocket(_) => meta::SettingName::NexusSocket,
-        meta::Set::MetaNexusSocket(_) => meta::SettingName::MetaNexusSocket,
-        meta::Set::CallTimeout(_) => meta::SettingName::CallTimeout,
-        meta::Set::OutputLimit(_) => meta::SettingName::OutputLimit,
-        meta::Set::TextBudget(_) => meta::SettingName::TextBudget,
-        meta::Set::TranslatorFrameCapacity(_) => meta::SettingName::TranslatorFrameCapacity,
-        meta::Set::TranslatorTransportTimeout(_) => meta::SettingName::TranslatorTransportTimeout,
-        meta::Set::GitExecutable(_) => meta::SettingName::GitExecutable,
+        Ok(core)
     }
 }
 
-fn setting_owner(set: &meta::Set) -> meta::Keeper {
-    match set {
-        meta::Set::NexusSocket(_) | meta::Set::MetaNexusSocket(_) | meta::Set::CallTimeout(_)
-        | meta::Set::OutputLimit(_) | meta::Set::TextBudget(_) | meta::Set::TranslatorFrameCapacity(_)
-        | meta::Set::TranslatorTransportTimeout(_)
-        | meta::Set::GitExecutable(_) => meta::Keeper::Translator,
-        _ => meta::Keeper::Nexus,
+/// A bootstrap whose admission the Nexus checks before it has any effect.
+trait AdmissionChecking {
+    /// Refuses a bootstrap whose admission is not valid.
+    fn validate_bootstrap(&self) -> Result<(), BootstrapError>;
+}
+
+impl AdmissionChecking for NexusBootstrap {
+    fn validate_bootstrap(&self) -> Result<(), BootstrapError> {
+        belief_nexus_wire::ValidAdmission::try_from(&self.admission)
+            .map_err(|_| BootstrapError::InvalidAdmission)?;
+        Ok(())
     }
 }
 
-fn resolve_refusal(error: ResolveError) -> wire::Refusal {
-    match error {
-        ResolveError::Ambiguous { name, repositories } => {
-            let repository = repositories
-                .first()
-                .cloned()
-                .unwrap_or_else(|| wire::Repository(wire::RepositoryPath(String::new())));
-            wire::Refusal::Source(wire::SourceFailure {
-                repository,
-                source_operation: wire::SourceOperation::Resolving,
-                source_evidence: wire::SourceEvidence::Ambiguous(wire::Ambiguous_Data {
-                    module_name: name,
-                    repository_vector: repositories,
-                }),
-            })
-        }
-        ResolveError::MissingPlacement(_) => wire::Refusal::NotReady,
+/// The configured peers of the Nexus.
+trait PeerOwning {
+    /// The owner of the peer whose identity is the caller's, when one is configured.
+    fn peer_owner(&self, caller: &translator::Caller) -> Option<wire::Owner>;
+}
+
+impl PeerOwning for wire::PeerList {
+    fn peer_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
+        self.0.iter().find(|peer| peer.peer_identity.user_id == caller.user_id && peer.peer_identity.process_id == caller.process_id)
+            .map(|peer| wire::Owner::Peer(peer.peer_id.clone()))
     }
 }
 
-fn map_source(
-    refusal: emission::SourceRefusal,
-    operation: wire::SourceOperation,
-) -> wire::SourceFailure {
-    wire::SourceFailure {
-        repository: refusal.repository,
-        source_operation: operation,
-        source_evidence: match refusal.source_evidence {
-            emission::SourceEvidence::NotRepository => wire::SourceEvidence::NotRepository,
-            emission::SourceEvidence::MainUnavailable => wire::SourceEvidence::MainUnavailable,
-            emission::SourceEvidence::RevisionUnavailable => {
-                wire::SourceEvidence::RevisionUnavailable
+/// A failure to resolve module names, refused as the public wire refuses it.
+trait ResolveRefusing {
+    /// The refusal a caller receives for this failure.
+    fn resolve_refusal(self) -> wire::Refusal;
+}
+
+impl ResolveRefusing for ResolveError {
+    fn resolve_refusal(self) -> wire::Refusal {
+        match self {
+            ResolveError::Ambiguous { name, repositories } => {
+                let repository = repositories
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| wire::Repository(wire::RepositoryPath(String::new())));
+                wire::Refusal::Source(wire::SourceFailure {
+                    repository,
+                    source_operation: wire::SourceOperation::Resolving,
+                    source_evidence: wire::SourceEvidence::Ambiguous(wire::Ambiguous_Data {
+                        module_name: name,
+                        repository_vector: repositories,
+                    }),
+                })
             }
-            emission::SourceEvidence::InvalidModule(value) => wire::SourceEvidence::InvalidModule(wire::InvalidModule {
-                module_name: value.module_name,
-                relative_path: value.relative_path,
-                invalid_placement: match value.invalid_placement {
-                    emission::InvalidPlacement::Unknown(value) => wire::InvalidPlacement::Unknown(value),
-                    emission::InvalidPlacement::NonScalar => wire::InvalidPlacement::NonScalar,
-                    emission::InvalidPlacement::Duplicate => wire::InvalidPlacement::Duplicate,
-                },
-            }),
-            emission::SourceEvidence::Translator(value) => wire::SourceEvidence::Translator(value),
-        },
-    }
-}
-
-fn file_refusal(workspace: wire::Workspace) -> wire::Refusal {
-    wire::Refusal::File(wire::FileFailure {
-        workspace,
-        file_operation: wire::FileOperation::Staging,
-        file_evidence: wire::FileEvidence::PermissionDenied,
-    })
-}
-
-fn matrix_failure(operation: wire::MatrixOperation, error: MemoryError) -> wire::MatrixFailure {
-    wire::MatrixFailure {
-        matrix_operation: operation,
-        matrix_evidence: match error {
-            MemoryError::Unavailable => wire::MatrixEvidence::Unavailable,
-            MemoryError::Corrupt => wire::MatrixEvidence::Corrupt,
-        },
-    }
-}
-
-fn matrix_refusal(operation: wire::MatrixOperation) -> wire::Refusal {
-    wire::Refusal::Matrix(matrix_failure(operation, MemoryError::Unavailable))
-}
-
-fn refusal_kind(refusal: &wire::Refusal) -> wire::RefusalKind {
-    match refusal {
-        wire::Refusal::Source(_) => wire::RefusalKind::Source,
-        wire::Refusal::File(_) => wire::RefusalKind::File,
-        wire::Refusal::Matrix(_) => wire::RefusalKind::Matrix,
-        wire::Refusal::NotAuthorized(_) => wire::RefusalKind::NotAuthorized,
-        wire::Refusal::SubscriberCapacityReached(_) => {
-            wire::RefusalKind::SubscriberCapacityReached
+            ResolveError::MissingPlacement(_) => wire::Refusal::NotReady,
         }
-        wire::Refusal::NotReady => wire::RefusalKind::NotReady,
+    }
+}
+
+/// A source the translator refused, as the public wire reports it.
+trait SourceRefusing {
+    /// The failure a caller receives, at the operation that was attempted.
+    fn source_failure(self, operation: wire::SourceOperation) -> wire::SourceFailure;
+}
+
+impl SourceRefusing for emission::SourceRefusal {
+    fn source_failure(self, operation: wire::SourceOperation) -> wire::SourceFailure {
+        wire::SourceFailure {
+            repository: self.repository,
+            source_operation: operation,
+            source_evidence: match self.source_evidence {
+                emission::SourceEvidence::NotRepository => wire::SourceEvidence::NotRepository,
+                emission::SourceEvidence::MainUnavailable => wire::SourceEvidence::MainUnavailable,
+                emission::SourceEvidence::RevisionUnavailable => {
+                    wire::SourceEvidence::RevisionUnavailable
+                }
+                emission::SourceEvidence::InvalidModule(value) => wire::SourceEvidence::InvalidModule(wire::InvalidModule {
+                    module_name: value.module_name,
+                    relative_path: value.relative_path,
+                    invalid_placement: match value.invalid_placement {
+                        emission::InvalidPlacement::Unknown(value) => wire::InvalidPlacement::Unknown(value),
+                        emission::InvalidPlacement::NonScalar => wire::InvalidPlacement::NonScalar,
+                        emission::InvalidPlacement::Duplicate => wire::InvalidPlacement::Duplicate,
+                    },
+                }),
+                emission::SourceEvidence::Translator(value) => wire::SourceEvidence::Translator(value),
+            },
+        }
+    }
+}
+
+/// A workspace a file operation was refused for.
+trait FileRefusing {
+    /// The refusal of staging the workspace's files.
+    fn file_refusal(self) -> wire::Refusal;
+}
+
+impl FileRefusing for wire::Workspace {
+    fn file_refusal(self) -> wire::Refusal {
+        wire::Refusal::File(wire::FileFailure {
+            workspace: self,
+            file_operation: wire::FileOperation::Staging,
+            file_evidence: wire::FileEvidence::PermissionDenied,
+        })
+    }
+}
+
+/// A failure of the Matrix, as the public wire reports it.
+trait MatrixFailing {
+    /// The failure at the operation that was attempted.
+    fn matrix_failure(self, operation: wire::MatrixOperation) -> wire::MatrixFailure;
+}
+
+impl MatrixFailing for MemoryError {
+    fn matrix_failure(self, operation: wire::MatrixOperation) -> wire::MatrixFailure {
+        wire::MatrixFailure {
+            matrix_operation: operation,
+            matrix_evidence: match self {
+                MemoryError::Unavailable => wire::MatrixEvidence::Unavailable,
+                MemoryError::Corrupt => wire::MatrixEvidence::Corrupt,
+            },
+        }
+    }
+}
+
+/// A Matrix operation that could not be done.
+trait MatrixRefusing {
+    /// The refusal for the Matrix being unavailable at this operation.
+    fn matrix_refusal(self) -> wire::Refusal;
+}
+
+impl MatrixRefusing for wire::MatrixOperation {
+    fn matrix_refusal(self) -> wire::Refusal {
+        wire::Refusal::Matrix(MemoryError::Unavailable.matrix_failure(self))
+    }
+}
+
+/// A refusal, as the kind of it that is announced.
+trait RefusalClassifying {
+    /// Which of the refusals this is.
+    fn refusal_kind(&self) -> wire::RefusalKind;
+}
+
+impl RefusalClassifying for wire::Refusal {
+    fn refusal_kind(&self) -> wire::RefusalKind {
+        match self {
+            wire::Refusal::Source(_) => wire::RefusalKind::Source,
+            wire::Refusal::File(_) => wire::RefusalKind::File,
+            wire::Refusal::Matrix(_) => wire::RefusalKind::Matrix,
+            wire::Refusal::NotAuthorized(_) => wire::RefusalKind::NotAuthorized,
+            wire::Refusal::SubscriberCapacityReached(_) => {
+                wire::RefusalKind::SubscriberCapacityReached
+            }
+            wire::Refusal::NotReady => wire::RefusalKind::NotReady,
+        }
     }
 }
 
@@ -229,25 +255,30 @@ struct WatchFailure {
     source_failure: wire::SourceFailure,
 }
 
-fn watch_unavailable(
-    repository: wire::Repository,
-    revision: Option<wire::SourceRevision>,
-) -> WatchFailure {
-    WatchFailure {
-        repository: repository.clone(),
-        source_revision_option: revision,
-        source_failure: wire::SourceFailure {
-            repository,
-            source_operation: wire::SourceOperation::Watching,
-            source_evidence: wire::SourceEvidence::MainUnavailable,
-        },
+/// A watch that could not observe a repository.
+trait WatchFailing {
+    /// The failure of watching a repository whose main is unavailable, at the revision last observed.
+    fn unavailable(repository: wire::Repository, revision: Option<wire::SourceRevision>) -> Self;
+}
+
+impl WatchFailing for WatchFailure {
+    fn unavailable(repository: wire::Repository, revision: Option<wire::SourceRevision>) -> Self {
+        WatchFailure {
+            repository: repository.clone(),
+            source_revision_option: revision,
+            source_failure: wire::SourceFailure {
+                repository,
+                source_operation: wire::SourceOperation::Watching,
+                source_evidence: wire::SourceEvidence::MainUnavailable,
+            },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carried::Diagnosed as _;
+    use carried::{Diagnosed as _, Unanswered};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -530,7 +561,7 @@ mod tests {
         workspace: &wire::Workspace,
     ) -> emission::Outcome {
         let stored = daemon.workspace(workspace).unwrap();
-        let mut core = rebuild_core(&daemon.memory).unwrap();
+        let mut core = daemon.memory.rebuild_core().unwrap();
         core.observe(next.clone().into()).unwrap();
         let defaults = stored.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
         let plan = core.prepare_furnish_with_defaults(stored.furnish_request.clone(), &defaults).unwrap();
@@ -1554,7 +1585,7 @@ mod tests {
         assert_eq!(daemon.store.stores, stores);
         assert_eq!(
             daemon.watch_failures,
-            vec![watch_unavailable(repository(), Some(wire::SourceRevision("one".into())))]
+            vec![WatchFailure::unavailable(repository(), Some(wire::SourceRevision("one".into())))]
         );
     }
 
@@ -1608,7 +1639,7 @@ mod tests {
                     source_operation: emission::SourceOperation::ReadingMain,
                     source_evidence: emission::SourceEvidence::MainUnavailable,
                 })),
-                watch_unavailable(repository(), Some(wire::SourceRevision("one".into()))),
+                WatchFailure::unavailable(repository(), Some(wire::SourceRevision("one".into()))),
             ),
             (
                 emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
@@ -2356,7 +2387,7 @@ mod tests {
                 source_operation: wire::SourceOperation::Watching,
                 source_evidence,
             });
-            assert_eq!(refusal_kind(&refusal), wire::RefusalKind::Source);
+            assert_eq!(refusal.refusal_kind(), wire::RefusalKind::Source);
         }
         let caller = caller();
         let remaining = [
@@ -2368,13 +2399,13 @@ mod tests {
                 }),
                 wire::RefusalKind::File,
             ),
-            (matrix_refusal(wire::MatrixOperation::Recovering), wire::RefusalKind::Matrix),
+            (wire::MatrixOperation::Recovering.matrix_refusal(), wire::RefusalKind::Matrix),
             (wire::Refusal::NotAuthorized(caller), wire::RefusalKind::NotAuthorized),
             (wire::Refusal::SubscriberCapacityReached(4), wire::RefusalKind::SubscriberCapacityReached),
             (wire::Refusal::NotReady, wire::RefusalKind::NotReady),
         ];
         for (refusal, expected) in remaining {
-            assert_eq!(refusal_kind(&refusal), expected);
+            assert_eq!(refusal.refusal_kind(), expected);
         }
     }
 
@@ -2495,21 +2526,16 @@ impl PreparesMemory for NexusBootstrap {
         use bootstrap::Validating;
         use translator::placement::{Held, ScopedPreparation};
         self.validated(effective_user).map_err(BootstrapError::Refused)?;
-        validate_bootstrap(self)?;
+        self.validate_bootstrap()?;
         self.place
             .with_prepared_place(|prepared| {
-                Ok::<_, std::convert::Infallible>(prepared.state().join(belief_nexus_wire::memory_file().0))
+                Ok::<_, std::convert::Infallible>(prepared.state().join(belief_nexus_wire::BeliefNexus::memory_file().0))
             })
             .map_err(|held| match held {
                 Held::Preparation(error) => BootstrapError::Preparation(error.to_string()),
                 Held::Operation(never) => match never {},
             })
     }
-}
-
-/// The effective user the daemon runs as, which a bootstrap owner must be.
-pub fn effective_user() -> i64 {
-    i64::from(nix::unistd::Uid::effective().as_raw())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2523,9 +2549,15 @@ pub trait MemoryStore {
     fn store(&mut self, image: &MemoryImage) -> Result<(), MemoryError>;
 }
 
-impl<E: EmissionPort> Daemon<E, BeliefMatrix> {
-    pub fn start_file(bootstrap: DaemonBootstrap, effects: E) -> Result<Self, BootstrapError> {
-        let store = BeliefMatrix::open(&bootstrap.nexus.prepared_memory(effective_user())?).map_err(BootstrapError::Memory)?;
+/// A Daemon that starts from the Matrix file its bootstrap names.
+pub trait FileStarting: Starting<Store = BeliefMatrix> {
+    /// Opens the Matrix file in the prepared place of the bootstrap and starts from it.
+    fn start_file(bootstrap: DaemonBootstrap, effects: Self::Effects) -> Result<Self, BootstrapError>;
+}
+
+impl<E: EmissionPort> FileStarting for Daemon<E, BeliefMatrix> {
+    fn start_file(bootstrap: DaemonBootstrap, effects: E) -> Result<Self, BootstrapError> {
+        let store = BeliefMatrix::open(&bootstrap.nexus.prepared_memory(NexusBootstrap::effective_user())?).map_err(BootstrapError::Memory)?;
         Self::start(bootstrap, effects, store)
     }
 }
@@ -2536,8 +2568,8 @@ pub trait EmissionPort {
     fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer;
 }
 
-impl Configuration {
-    fn empty() -> Self {
+impl Default for Configuration {
+    fn default() -> Self {
         Self {
             configuration_revision: meta::ConfigurationRevision(0),
             subscriber_capacity_option: None,
@@ -2551,7 +2583,24 @@ impl Configuration {
             translator_sets: TranslatorSets(Vec::new()),
         }
     }
+}
 
+/// A configuration that says which settings it still lacks.
+trait ReadinessReporting {
+    /// The settings not yet set, the Nexus's own first and then the translator's.
+    fn missing(&self) -> Vec<meta::SettingName>;
+
+    /// The settings the translator needs that are not yet set.
+    fn translator_missing(&self) -> Vec<meta::SettingName>;
+
+    /// Ready, or awaiting what is missing.
+    fn readiness(&self) -> meta::Readiness;
+
+    /// Whether nothing is missing.
+    fn ready(&self) -> bool;
+}
+
+impl ReadinessReporting for Configuration {
     fn missing(&self) -> Vec<meta::SettingName> {
         let mut missing = Vec::new();
         if self.subscriber_capacity_option.is_none() {
@@ -2567,27 +2616,43 @@ impl Configuration {
     }
 
     fn translator_missing(&self) -> Vec<meta::SettingName> {
-        let required = [
-            meta::SettingName::NexusSocket, meta::SettingName::MetaNexusSocket,
-            meta::SettingName::CallTimeout, meta::SettingName::OutputLimit,
-            meta::SettingName::TextBudget, meta::SettingName::TranslatorFrameCapacity,
-            meta::SettingName::TranslatorTransportTimeout,
-            meta::SettingName::GitExecutable,
-        ];
-        required.into_iter().filter(|name| !self.translator_sets.0.iter().any(|set| &setting_name(set) == name)).collect()
+        self.translator_sets.0.translator_missing()
     }
 
+    fn readiness(&self) -> meta::Readiness {
+        let missing = self.missing();
+        if missing.is_empty() {
+            meta::Readiness::Ready
+        } else {
+            meta::Readiness::Awaiting(missing.unkeyed_addresses())
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.missing().is_empty()
+    }
+}
+
+/// A configuration described to the translator and to the meta caller.
+trait ConfigurationReporting {
+    /// The settings the translator keeps, with the revision and readiness they make.
+    fn translator_configuration(&self) -> meta::TranslatorConfiguration;
+
+    /// Every value set, each as the Set that sets it, with the revision and
+    /// readiness they make.
+    fn current(&self) -> meta::CurrentConfiguration;
+}
+
+impl ConfigurationReporting for Configuration {
     fn translator_configuration(&self) -> meta::TranslatorConfiguration {
         let missing = self.translator_missing();
         meta::TranslatorConfiguration {
             configuration_revision: self.configuration_revision,
             set_vector: self.translator_sets.0.clone(),
-            readiness: if missing.is_empty() { meta::Readiness::Ready } else { meta::Readiness::Awaiting(unkeyed_addresses(missing)) },
+            readiness: if missing.is_empty() { meta::Readiness::Ready } else { meta::Readiness::Awaiting(missing.unkeyed_addresses()) },
         }
     }
 
-    /// Every value set, each as the Set that sets it, with the revision and
-    /// readiness they make.
     fn current(&self) -> meta::CurrentConfiguration {
         let mut sets: Vec<meta::Set> = Vec::new();
         sets.extend(self.subscriber_capacity_option.map(|capacity| meta::Set::SubscriberCapacity(capacity.0)));
@@ -2605,20 +2670,18 @@ impl Configuration {
             readiness: self.readiness(),
         }
     }
+}
 
-    fn readiness(&self) -> meta::Readiness {
-        let missing = self.missing();
-        if missing.is_empty() {
-            meta::Readiness::Ready
-        } else {
-            meta::Readiness::Awaiting(unkeyed_addresses(missing))
-        }
-    }
+/// A configuration that holds the layouts and placement defaults workspaces are furnished by.
+trait FurnishingDefaults {
+    /// The layout configured for a harness.
+    fn layout_for(&self, harness: &wire::Harness) -> Option<meta::Layout>;
 
-    fn ready(&self) -> bool {
-        self.missing().is_empty()
-    }
+    /// The placement configured for each kind of module.
+    fn placement_defaults(&self) -> HashMap<wire::Kind, wire::Placement>;
+}
 
+impl FurnishingDefaults for Configuration {
     fn layout_for(&self, harness: &wire::Harness) -> Option<meta::Layout> {
         self.harness_layout_vector.iter().find(|value| &value.harness == harness).map(|value| value.layout.clone())
     }
@@ -2627,6 +2690,7 @@ impl Configuration {
         self.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect()
     }
 }
+
 
 /// What the Nexus holds while it runs, which its Matrix keeps: the Nexus's own state, every
 /// registered source, and every workspace.
@@ -2640,11 +2704,11 @@ pub struct MemoryImage {
     pub next_event_sequence: i64,
 }
 
-impl MemoryImage {
-    fn empty(owner: wire::Owner) -> Self {
+impl From<wire::Owner> for MemoryImage {
+    fn from(owner: wire::Owner) -> Self {
         Self {
             owner,
-            configuration: Configuration::empty(),
+            configuration: Configuration::default(),
             repositories: Vec::new(),
             workspaces: Vec::new(),
             cleanup_maintenance: Vec::new(),
@@ -2652,6 +2716,7 @@ impl MemoryImage {
         }
     }
 }
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -2686,23 +2751,41 @@ pub struct Daemon<E, M> {
     announced: tokio::sync::watch::Sender<i64>,
 }
 
-impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
-    pub fn start(
+/// A Daemon that starts from its bootstrap.
+pub trait Starting: Sized {
+    /// The emission lane the Daemon carries its effects over.
+    type Effects;
+    /// The Matrix the Daemon keeps its memory in.
+    type Store;
+
+    /// Starts a Daemon from its bootstrap, its emission lane and its Matrix: the state held is restored, and what a restart leaves pending is recovered.
+    fn start(
+        bootstrap: DaemonBootstrap,
+        effects: Self::Effects,
+        store: Self::Store,
+    ) -> Result<Self, BootstrapError>;
+}
+
+impl<E: EmissionPort, M: MemoryStore> Starting for Daemon<E, M> {
+    type Effects = E;
+    type Store = M;
+
+    fn start(
         bootstrap: DaemonBootstrap,
         effects: E,
         mut store: M,
     ) -> Result<Self, BootstrapError> {
-        validate_bootstrap(&bootstrap.nexus)?;
+        bootstrap.nexus.validate_bootstrap()?;
         let loaded = store.load().map_err(BootstrapError::Memory)?;
         let bootstrap_owner = bootstrap::Owning::owner(&bootstrap.nexus);
-        let memory = loaded.clone().unwrap_or_else(|| MemoryImage::empty(bootstrap_owner));
+        let memory = loaded.clone().unwrap_or_else(|| MemoryImage::from(bootstrap_owner));
         if memory.next_event_sequence < 1 || memory.configuration.configuration_revision.0 < 0 {
             return Err(BootstrapError::CorruptState);
         }
         if loaded.is_none() {
             store.store(&memory).map_err(BootstrapError::Memory)?;
         }
-        let core = rebuild_core(&memory).map_err(|_| BootstrapError::CorruptState)?;
+        let core = memory.rebuild_core().map_err(|_| BootstrapError::CorruptState)?;
         let mut daemon = Self {
             effects,
             store,
@@ -2718,58 +2801,33 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         daemon.reconcile_startup();
         Ok(daemon)
     }
+}
 
-    fn reconcile_startup(&mut self) {
-        let workspaces = self.core.retry_workspaces();
-        for workspace in workspaces {
-            let Some(stored) = self.workspace(&workspace).cloned() else {
-                continue;
-            };
-            if stored.publication_option.is_some() {
-                continue;
-            }
-            let owner = stored.owner.clone();
-            if let wire::Output::Refused(refusal) = self.furnish(
-                owner.clone(),
-                translator::Caller {
-                    user_id: translator::UserId(0),
-                    process_id: translator::ProcessId(0),
-                },
-                stored.furnish_request,
-            ) {
-                self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
-                    workspace,
-                    refusal_kind: refusal_kind(&refusal),
-                })));
-            }
-        }
-    }
+/// A Daemon that answers the public and meta calls it is given.
+pub trait Answering {
+    /// Answers one public call for the login that made it.
+    fn handle(&mut self, call: PublicCall) -> wire::Output;
 
-    /// One emission carried to the translator under the configuration as it
-    /// stands, answered by its own outcome, or by its refusal when the
-    /// translator did not answer it under that configuration.
-    fn emit_effect<Effect: Carried>(&mut self, effect: Effect) -> Effect::Outcome {
-        let revision = self.memory.configuration.configuration_revision;
-        let attempt = emission::EmissionAttempt {
-            configuration_revision: revision,
-            translator_configuration: self.memory.configuration.translator_configuration(),
-            emission: effect.clone().carried(),
-        };
-        match self.effects.emit(attempt) {
-            emission::EmissionAnswer::Attempted(attempted) if attempted.configuration_revision == revision => {
-                Effect::answered(attempted.outcome).unwrap_or_else(|| effect.unanswered(Unanswered::OtherOutcome))
-            }
-            emission::EmissionAnswer::Attempted(_) => effect.unanswered(Unanswered::OtherRevision),
-            emission::EmissionAnswer::LaneFailed(failure) => effect.unanswered(Unanswered::LaneFailed(failure)),
-        }
-    }
+    /// Answers one public call for the owner it is admitted as.
+    fn handle_as(&mut self, call: PublicCall, owner: wire::Owner) -> wire::Output;
 
-    pub fn handle(&mut self, call: PublicCall) -> wire::Output {
+    /// Answers one meta call: observes the configuration, or applies one setting under the revision the caller expects.
+    fn configure(&mut self, call: MetaCall) -> meta::Output;
+
+    /// Answers one meta exchange: a call, or the restoring of the translator configuration.
+    fn meta_transport(&mut self, input: meta_call::Input) -> meta_call::Output;
+
+    /// The repositories registered, each watched for its main moving.
+    fn registered_repositories(&self) -> Vec<wire::Repository>;
+}
+
+impl<E: EmissionPort, M: MemoryStore> Answering for Daemon<E, M> {
+    fn handle(&mut self, call: PublicCall) -> wire::Output {
         let owner = wire::Owner::Login(call.caller.user_id);
         self.handle_as(call, owner)
     }
 
-    pub fn handle_as(&mut self, call: PublicCall, owner: wire::Owner) -> wire::Output {
+    fn handle_as(&mut self, call: PublicCall, owner: wire::Owner) -> wire::Output {
         if !self.owner_allowed(&owner) {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(call.caller));
         }
@@ -2784,7 +2842,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 .core
                 .resolve(&names)
                 .map(wire::Output::Resolved)
-                .unwrap_or_else(|error| wire::Output::Refused(resolve_refusal(error))),
+                .unwrap_or_else(|error| wire::Output::Refused(error.resolve_refusal())),
             wire::Input::Furnish(request) => self.furnish(owner, call.caller, request),
             wire::Input::Subscribe => self
                 .subscribe(owner)
@@ -2793,36 +2851,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
     }
 
-    pub fn open_subscription(&mut self, call: PublicCall) -> Result<Subscription, wire::Output> {
-        let owner = wire::Owner::Login(call.caller.user_id);
-        self.open_subscription_as(call, owner)
-    }
-
-    pub fn open_subscription_as(&mut self, call: PublicCall, owner: wire::Owner) -> Result<Subscription, wire::Output> {
-        if !self.owner_allowed(&owner) {
-            return Err(wire::Output::Refused(wire::Refusal::NotAuthorized(
-                call.caller,
-            )));
-        }
-        if !self.memory.configuration.ready() {
-            return Err(wire::Output::Refused(wire::Refusal::NotReady));
-        }
-        if !matches!(call.query, wire::Input::Subscribe) {
-            return Err(wire::Output::Refused(wire::Refusal::NotReady));
-        }
-        self.subscribe(owner).map_err(wire::Output::Refused)
-    }
-
-    /// The repositories registered, each watched for its main moving.
-    pub fn registered_repositories(&self) -> Vec<wire::Repository> {
-        self.memory
-            .repositories
-            .iter()
-            .map(|stored| stored.source_snapshot.repository.clone())
-            .collect()
-    }
-
-    pub fn configure(&mut self, call: MetaCall) -> meta::Output {
+    fn configure(&mut self, call: MetaCall) -> meta::Output {
         if self.memory.owner != wire::Owner::Login(call.caller.user_id) {
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::NotAuthorized(
                 call.caller,
@@ -2858,7 +2887,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Invalid(
                 meta::Invalid {
                     keeper: meta::Keeper::Nexus,
-                    setting_address: setting_address(&set),
+                    setting_address: set.address(),
                     string: message.into(),
                 },
             ));
@@ -2895,9 +2924,9 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             }
             meta::Set::NexusFrameCapacity(value) => self.memory.configuration.nexus_frame_capacity_option = Some(NexusFrameCapacity(*value)),
             meta::Set::NexusTransportTimeout(value) => self.memory.configuration.nexus_transport_timeout_option = Some(NexusTransportTimeout(*value)),
-            _ if setting_owner(&set) == meta::Keeper::Translator => {
-                let name = setting_address(&set);
-                self.memory.configuration.translator_sets.0.retain(|current| setting_address(current) != name);
+            _ if set.keeper() == meta::Keeper::Translator => {
+                let name = set.address();
+                self.memory.configuration.translator_sets.0.retain(|current| current.address() != name);
                 self.memory.configuration.translator_sets.0.push(set.clone());
             }
             _ => unreachable!("all Nexus-owned settings are handled above"),
@@ -2907,7 +2936,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             self.memory.configuration = previous;
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Unavailable);
         }
-        let keeper = setting_owner(&set);
+        let keeper = set.keeper();
         meta::Output::Configured(meta::ConfiguredState {
             set,
             keeper,
@@ -2916,7 +2945,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         })
     }
 
-    pub fn meta_transport(&mut self, input: meta_call::Input) -> meta_call::Output {
+    fn meta_transport(&mut self, input: meta_call::Input) -> meta_call::Output {
         match input {
             meta_call::Input::Call(call) => meta_call::Output::Answered(self.configure(call)),
             meta_call::Input::RestoreTranslatorConfiguration => {
@@ -2925,28 +2954,126 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
     }
 
-    /// Announces the sequence of each event recorded from now on.
-    pub fn announcements(&self) -> tokio::sync::watch::Receiver<i64> {
-        self.announced.subscribe()
-    }
-
-    pub fn recover_pending(&mut self) -> Vec<wire::Output> {
-        let workspaces: Vec<_> = self
-            .memory
-            .workspaces
+    fn registered_repositories(&self) -> Vec<wire::Repository> {
+        self.memory
+            .repositories
             .iter()
-            .filter(|record| record.publication_option.is_some())
-            .map(|record| record.furnish_request.workspace.clone())
-            .collect();
-        workspaces
-            .into_iter()
-            .filter_map(|workspace| self.recover_one(&workspace))
+            .map(|stored| stored.source_snapshot.repository.clone())
             .collect()
     }
+}
 
-    /// Observes every registered repository once, then retries what failed
-    /// before: the watch calls it whenever a main may have moved.
-    pub fn observe_repositories(&mut self) -> Vec<Event> {
+/// A Daemon that opens subscriptions and hands each the events recorded for it.
+pub trait Subscribing {
+    /// Opens a subscription for the login that made the call.
+    fn open_subscription(&mut self, call: PublicCall) -> Result<Subscription, wire::Output>;
+
+    /// Opens a subscription for the owner the call is admitted as, or refuses it.
+    fn open_subscription_as(&mut self, call: PublicCall, owner: wire::Owner) -> Result<Subscription, wire::Output>;
+
+    /// Records an opening frame and adds a subscriber for the owner, within the subscriber capacity.
+    fn subscribe(&mut self, owner: wire::Owner) -> Result<Subscription, wire::Refusal>;
+
+    /// The events recorded for a subscriber since it last drained, or None once it is closed.
+    fn drain(&mut self, id: i64) -> Option<Vec<Event>>;
+
+    /// Closes a subscriber and drops the events only it still held.
+    fn unsubscribe(&mut self, id: i64);
+
+    /// The owner a subscriber was opened for.
+    fn subscriber_owner(&self, id: i64) -> Option<&wire::Owner>;
+
+    /// Announces the sequence of each event recorded from now on.
+    fn announcements(&self) -> tokio::sync::watch::Receiver<i64>;
+}
+
+impl<E: EmissionPort, M: MemoryStore> Subscribing for Daemon<E, M> {
+    fn open_subscription(&mut self, call: PublicCall) -> Result<Subscription, wire::Output> {
+        let owner = wire::Owner::Login(call.caller.user_id);
+        self.open_subscription_as(call, owner)
+    }
+
+    fn open_subscription_as(&mut self, call: PublicCall, owner: wire::Owner) -> Result<Subscription, wire::Output> {
+        if !self.owner_allowed(&owner) {
+            return Err(wire::Output::Refused(wire::Refusal::NotAuthorized(
+                call.caller,
+            )));
+        }
+        if !self.memory.configuration.ready() {
+            return Err(wire::Output::Refused(wire::Refusal::NotReady));
+        }
+        if !matches!(call.query, wire::Input::Subscribe) {
+            return Err(wire::Output::Refused(wire::Refusal::NotReady));
+        }
+        self.subscribe(owner).map_err(wire::Output::Refused)
+    }
+
+    fn subscribe(&mut self, owner: wire::Owner) -> Result<Subscription, wire::Refusal> {
+        let capacity = self.memory.configuration.subscriber_capacity_option.map_or(0, |capacity| capacity.0);
+        if self.subscribers.len() as i64 >= capacity {
+            return Err(wire::Refusal::SubscriberCapacityReached(capacity));
+        }
+        let id = self.next_subscriber;
+        let Some(next_subscriber) = id.checked_add(1) else {
+            return Err(wire::MatrixOperation::Recording.matrix_refusal());
+        };
+        let opened = Frame::Opened(wire::Workspaces(self.state(&owner)));
+        let Some(initial) = self.next_event(owner.clone(), opened) else {
+            return Err(wire::MatrixOperation::Recording.matrix_refusal());
+        };
+        self.next_subscriber = next_subscriber;
+        self.subscribers.insert(
+            id,
+            Subscriber {
+                owner,
+                after: initial.sequence,
+            },
+        );
+        if self.persist().is_err() {
+            self.subscribers.remove(&id);
+            self.memory.next_event_sequence = initial.sequence;
+            self.next_subscriber = id;
+            return Err(wire::MatrixOperation::Recording.matrix_refusal());
+        }
+        Ok(Subscription { id, initial })
+    }
+
+    fn drain(&mut self, id: i64) -> Option<Vec<Event>> {
+        let subscriber = self.subscribers.get_mut(&id)?;
+        let events: Vec<_> = self
+            .events
+            .iter()
+            .filter(|event| event.sequence > subscriber.after)
+            .filter(|event| event.owner == subscriber.owner)
+            .cloned()
+            .collect();
+        subscriber.after = self.memory.next_event_sequence - 1;
+        self.prune_events();
+        Some(events)
+    }
+
+    fn unsubscribe(&mut self, id: i64) {
+        self.subscribers.remove(&id);
+        self.prune_events();
+    }
+
+    fn subscriber_owner(&self, id: i64) -> Option<&wire::Owner> {
+        Some(&self.subscribers.get(&id)?.owner)
+    }
+
+    fn announcements(&self) -> tokio::sync::watch::Receiver<i64> {
+        self.announced.subscribe()
+    }
+}
+
+/// A Daemon that observes its registered repositories.
+pub trait RepositoryObserving {
+    /// Observes every registered repository once, then retries what failed before: the watch calls it whenever a main may have moved.
+    fn observe_repositories(&mut self) -> Vec<Event>;
+}
+
+impl<E: EmissionPort, M: MemoryStore> RepositoryObserving for Daemon<E, M> {
+    fn observe_repositories(&mut self) -> Vec<Event> {
         let offset = self.events.len();
         self.watch_failures.clear();
         let repositories: Vec<_> = self
@@ -2966,21 +3093,21 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 emission::Snapshotting::Snapshotted(snapshot)
                     if snapshot.repository != repository => self
                         .watch_failures
-                        .push(watch_unavailable(repository, Some(old_revision))),
+                        .push(WatchFailure::unavailable(repository, Some(old_revision))),
                 emission::Snapshotting::Snapshotted(snapshot)
                     if snapshot.source_revision == old_revision => {}
                 emission::Snapshotting::Snapshotted(snapshot) => self.apply_snapshot(snapshot),
                 emission::Snapshotting::Refused(source)
                     if source.repository == repository =>
                 {
-                    let failure = map_source(source, wire::SourceOperation::Watching);
+                    let failure = source.source_failure(wire::SourceOperation::Watching);
                     self.watch_failures.push(WatchFailure {
                         repository,
                         source_revision_option: Some(old_revision),
                         source_failure: failure,
                     });
                 }
-                _ => self.watch_failures.push(watch_unavailable(
+                _ => self.watch_failures.push(WatchFailure::unavailable(
                     repository,
                     Some(old_revision),
                 )),
@@ -2991,28 +3118,129 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         self.maintain_workspaces();
         self.events[offset..].to_vec()
     }
+}
 
-    pub fn drain(&mut self, id: i64) -> Option<Vec<Event>> {
-        let subscriber = self.subscribers.get_mut(&id)?;
-        let events: Vec<_> = self
-            .events
+/// A Daemon that recovers the publications a restart left pending.
+pub trait Recovering {
+    /// Recovers each workspace whose publication was left pending, answering each recovery.
+    fn recover_pending(&mut self) -> Vec<wire::Output>;
+}
+
+impl<E: EmissionPort, M: MemoryStore> Recovering for Daemon<E, M> {
+    fn recover_pending(&mut self) -> Vec<wire::Output> {
+        let workspaces: Vec<_> = self
+            .memory
+            .workspaces
             .iter()
-            .filter(|event| event.sequence > subscriber.after)
-            .filter(|event| same_owner(&event.owner, &subscriber.owner))
-            .cloned()
+            .filter(|record| record.publication_option.is_some())
+            .map(|record| record.furnish_request.workspace.clone())
             .collect();
-        subscriber.after = self.memory.next_event_sequence - 1;
-        self.prune_events();
-        Some(events)
+        workspaces
+            .into_iter()
+            .filter_map(|workspace| self.recover_one(&workspace))
+            .collect()
+    }
+}
+
+/// A Daemon that grants a caller the owner it acts as.
+pub trait OwnerGranting {
+    /// The owner of the configured peer a caller is, if it is one.
+    fn direct_owner(&self, caller: &translator::Caller) -> Option<wire::Owner>;
+
+    /// The login owner of a caller, if the Nexus admits it.
+    fn login_owner(&self, caller: &translator::Caller) -> Option<wire::Owner>;
+}
+
+impl<E: EmissionPort, M: MemoryStore> OwnerGranting for Daemon<E, M> {
+    fn direct_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
+        self.memory.configuration.ordinary_peers.0.peer_owner(caller)
     }
 
-    pub fn unsubscribe(&mut self, id: i64) {
-        self.subscribers.remove(&id);
-        self.prune_events();
+    fn login_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
+        let owner = wire::Owner::Login(caller.user_id);
+        self.owner_allowed(&owner).then_some(owner)
+    }
+}
+
+/// A Daemon that reconciles what it restored with the sources as they stand.
+trait StartupReconciling {
+    /// Furnishes again each workspace the restored sources left out of date.
+    fn reconcile_startup(&mut self);
+}
+
+impl<E: EmissionPort, M: MemoryStore> StartupReconciling for Daemon<E, M> {
+    fn reconcile_startup(&mut self) {
+        let workspaces = self.core.retry_workspaces();
+        for workspace in workspaces {
+            let Some(stored) = self.workspace(&workspace).cloned() else {
+                continue;
+            };
+            if stored.publication_option.is_some() {
+                continue;
+            }
+            let owner = stored.owner.clone();
+            if let wire::Output::Refused(refusal) = self.furnish(
+                owner.clone(),
+                translator::Caller {
+                    user_id: translator::UserId(0),
+                    process_id: translator::ProcessId(0),
+                },
+                stored.furnish_request,
+            ) {
+                self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
+                    workspace,
+                    refusal_kind: refusal.refusal_kind(),
+                })));
+            }
+        }
+    }
+}
+
+/// A Daemon that records the events its subscribers drain.
+trait EventRecording {
+    /// The furnished workspaces an owner holds, in workspace order.
+    fn state(&self, owner: &wire::Owner) -> Vec<wire::FurnishedWorkspace>;
+
+    /// Records an event for an owner and announces it, or leaves it unrecorded when the Matrix refuses it.
+    fn event(&mut self, owner: wire::Owner, frame: Frame);
+
+    /// The next event of the sequence for an owner, or None when the sequence is spent.
+    fn next_event(&mut self, owner: wire::Owner, frame: Frame) -> Option<Event>;
+
+    /// Drops the events every subscriber has drained.
+    fn prune_events(&mut self);
+}
+
+impl<E: EmissionPort, M: MemoryStore> EventRecording for Daemon<E, M> {
+    fn state(&self, owner: &wire::Owner) -> Vec<wire::FurnishedWorkspace> {
+        let mut furnished: Vec<_> = self
+            .memory
+            .workspaces
+            .iter()
+            .filter(|workspace| workspace.owner == *owner)
+            .filter_map(|workspace| workspace.furnished_workspace_option.clone())
+            .collect();
+        furnished.sort_by_key(|value| value.workspace.0 .0.clone());
+        furnished
     }
 
-    pub fn subscriber_owner(&self, id: i64) -> Option<&wire::Owner> {
-        Some(&self.subscribers.get(&id)?.owner)
+    fn event(&mut self, owner: wire::Owner, frame: Frame) {
+        let Some(event) = self.next_event(owner, frame) else {
+            return;
+        };
+        if self.persist().is_ok() {
+            let sequence = event.sequence;
+            self.events.push(event);
+            self.announced.send_replace(sequence);
+        } else {
+            self.memory.next_event_sequence -= 1;
+        }
+    }
+
+    fn next_event(&mut self, owner: wire::Owner, frame: Frame) -> Option<Event> {
+        let sequence = self.memory.next_event_sequence;
+        self.memory.next_event_sequence = sequence.checked_add(1)?;
+        Some(Event { sequence, owner, frame })
     }
 
     fn prune_events(&mut self) {
@@ -3024,19 +3252,45 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .unwrap_or(self.memory.next_event_sequence - 1);
         self.events.retain(|event| event.sequence > after);
     }
+}
 
+/// A Daemon that registers sources and applies their changes.
+trait SourceRegistering {
+    /// Registers a repository for an owner: snapshots it, records it and furnishes again what it changes.
+    fn register(&mut self, owner: wire::Owner, caller: translator::Caller, repository: wire::Repository) -> wire::Output;
+
+    /// Records a repository snapshot in the core and the Matrix, restoring both when the Matrix refuses it.
+    fn install_repository(
+        &mut self,
+        owner: wire::Owner,
+        snapshot: emission::SourceSnapshot,
+    ) -> Result<SnapshotChange, ()>;
+
+    /// Records a changed snapshot of a registered repository and announces what it changed.
+    fn apply_snapshot(&mut self, snapshot: emission::SourceSnapshot);
+
+    /// A source's main moved: each owner the source or a workspace furnished again belongs to is told what changed, and which of its workspaces were furnished again.
+    fn announce_source_change(
+        &mut self,
+        repository: wire::Repository,
+        changed_modules: wire::ChangedModules,
+        refurnished: Vec<(wire::Owner, wire::Workspace)>,
+    );
+}
+
+impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
     fn register(&mut self, owner: wire::Owner, caller: translator::Caller, repository: wire::Repository) -> wire::Output {
         if self
             .memory
             .repositories
             .iter()
-            .any(|stored| !same_owner(&stored.owner, &owner))
+            .any(|stored| stored.owner != owner)
         {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
         }
         if self
             .repository(&repository)
-            .is_some_and(|stored| !same_owner(&stored.owner, &owner))
+            .is_some_and(|stored| stored.owner != owner)
         {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
         }
@@ -3044,8 +3298,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         {
             emission::Snapshotting::Snapshotted(snapshot) if snapshot.repository == repository => snapshot,
             emission::Snapshotting::Refused(refusal) if refusal.repository == repository => {
-                return wire::Output::Refused(wire::Refusal::Source(map_source(
-                    refusal,
+                return wire::Output::Refused(wire::Refusal::Source(refusal.source_failure(
                     wire::SourceOperation::Snapshotting,
                 )));
             }
@@ -3053,7 +3306,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         };
         let change = match self.install_repository(owner, first.clone()) {
             Ok(change) => change,
-            Err(()) => return wire::Output::Refused(matrix_refusal(wire::MatrixOperation::Recording)),
+            Err(()) => return wire::Output::Refused(wire::MatrixOperation::Recording.matrix_refusal()),
         };
         self.refurnish_changed_workspaces(change);
         // Immediate next observation closes the register/watch handoff window.
@@ -3092,16 +3345,103 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         self.sort();
         if self.persist().is_err() {
             self.memory = previous;
-            self.core = rebuild_core(&self.memory).map_err(|_| ())?;
+            self.core = self.memory.rebuild_core().map_err(|_| ())?;
             return Err(());
         }
         Ok(change)
     }
 
+    fn apply_snapshot(&mut self, snapshot: emission::SourceSnapshot) {
+        let previous = self.memory.clone();
+        let repository = snapshot.repository.clone();
+        let revision = snapshot.source_revision.clone();
+        let change = match self.core.observe(snapshot.clone().into()) {
+            Ok(change) => change,
+            Err(_) => {
+                self.watch_failures.push(WatchFailure::unavailable(
+                    repository,
+                    Some(revision),
+                ));
+                return;
+            }
+        };
+        if let Some(stored) = self.repository_mut(&repository) {
+            stored.source_snapshot = snapshot;
+        }
+        if self.persist().is_err() {
+            self.memory = previous;
+            if let Ok(core) = self.memory.rebuild_core() {
+                self.core = core;
+            }
+            return;
+        }
+        let changed_modules = wire::ChangedModules(change.changed.clone());
+        let refurnished = self.refurnish_changed_workspaces(change);
+        if !changed_modules.0.is_empty() {
+            self.announce_source_change(repository, changed_modules, refurnished);
+        }
+    }
+
+    fn announce_source_change(
+        &mut self,
+        repository: wire::Repository,
+        changed_modules: wire::ChangedModules,
+        refurnished: Vec<(wire::Owner, wire::Workspace)>,
+    ) {
+        let mut owners: Vec<wire::Owner> = self
+            .memory
+            .repositories
+            .iter()
+            .filter(|stored| stored.source_snapshot.repository == repository)
+            .map(|stored| stored.owner.clone())
+            .collect();
+        for (owner, _) in &refurnished {
+            if !owners.iter().any(|known| known == owner) {
+                owners.push(owner.clone());
+            }
+        }
+        for owner in owners {
+            let workspaces = refurnished
+                .iter()
+                .filter(|(refurnished_owner, _)| *refurnished_owner == owner)
+                .map(|(_, workspace)| workspace.clone())
+                .collect();
+            let change = wire::SourceChange {
+                repository: repository.clone(),
+                changed_modules: changed_modules.clone(),
+                refurnished_workspaces: wire::RefurnishedWorkspaces(workspaces),
+            };
+            self.event(owner, Frame::Changed(wire::Furnishing::Changed(change)));
+        }
+    }
+}
+
+/// A Daemon that furnishes workspaces and settles their publications.
+trait PublicationRunning {
+    /// Furnishes a workspace for an owner: plans the publication, records it as pending and publishes it.
+    fn furnish(&mut self, owner: wire::Owner, caller: translator::Caller, request: wire::FurnishRequest) -> wire::Output;
+
+    /// Carries one publication to the translator and records the workspace as furnished when it answers.
+    fn publish(&mut self, publication: emission::Publication) -> wire::Output;
+
+    /// Furnishes again each workspace a change touched, and answers those furnished, with their owners.
+    fn refurnish_changed_workspaces(&mut self, change: SnapshotChange) -> Vec<(wire::Owner, wire::Workspace)>;
+
+    /// Settles the pending publication of one workspace from what the translator finds published.
+    fn recover_one(&mut self, workspace: &wire::Workspace) -> Option<wire::Output>;
+
+    /// Recovers each pending publication and announces those that stay refused.
+    fn retry_pending_events(&mut self);
+
+    /// Cleans after each furnished workspace that has no publication pending.
+    fn maintain_workspaces(&mut self);
+}
+
+impl<E: EmissionPort, M: MemoryStore> PublicationRunning for Daemon<E, M> {
     fn furnish(&mut self, owner: wire::Owner, caller: translator::Caller, request: wire::FurnishRequest) -> wire::Output {
         if self
             .workspace(&request.workspace)
-            .is_some_and(|stored| !same_owner(&stored.owner, &owner))
+            .is_some_and(|stored| stored.owner != owner)
         {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
         }
@@ -3135,7 +3475,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         let retention = self.memory.configuration.retention_policy.clone();
         let plan = match self.core.prepare_furnish_with_defaults(request.clone(), &defaults) {
             Ok(plan) => plan,
-            Err(error) => return wire::Output::Refused(resolve_refusal(error)),
+            Err(error) => return wire::Output::Refused(error.resolve_refusal()),
         };
         let publication = match self.core.begin_publication(
             &plan,
@@ -3147,7 +3487,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             },
         ) {
             Ok(publication) => publication,
-            Err(_) => return wire::Output::Refused(file_refusal(request.workspace.clone())),
+            Err(_) => return wire::Output::Refused(request.workspace.clone().file_refusal()),
         };
         if let Some(stored) = self.workspace_mut(&request.workspace) {
             stored.owner = owner;
@@ -3174,12 +3514,10 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         self.sort();
         if self.persist().is_err() {
             self.memory = previous;
-            if let Ok(core) = rebuild_core(&self.memory) {
+            if let Ok(core) = self.memory.rebuild_core() {
                 self.core = core;
             }
-            return wire::Output::Refused(matrix_refusal(
-                wire::MatrixOperation::BeginningPublication,
-            ));
+            return wire::Output::Refused(wire::MatrixOperation::BeginningPublication.matrix_refusal());
         }
         self.publish(publication)
     }
@@ -3190,7 +3528,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             emission::Publishing::Published(state) if state.workspace == requested_workspace => {
                 let furnished = match self.core.complete_publication(&state) {
                     Ok(furnished) => furnished,
-                    Err(_) => return wire::Output::Refused(file_refusal(state.workspace)),
+                    Err(_) => return wire::Output::Refused(state.workspace.file_refusal()),
                 };
                 let before = self.workspace(&state.workspace).cloned();
                 let owner = before.as_ref().map(|stored| stored.owner.clone());
@@ -3215,16 +3553,15 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                             *stored = before;
                         }
                     }
-                    if let Ok(core) = rebuild_core(&self.memory) {
+                    if let Ok(core) = self.memory.rebuild_core() {
                         self.core = core;
                     }
                     let failure = wire::MatrixAfterPublication {
                         workspace: state.workspace,
                         generation_id: state.publication_identity.generation_id,
                         publication_revision: state.publication_identity.publication_revision,
-                        matrix_failure: matrix_failure(
+                        matrix_failure: error.matrix_failure(
                             wire::MatrixOperation::CompletingPublication,
-                            error,
                         ),
                     };
                     if let Some(owner) = owner {
@@ -3245,6 +3582,144 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
     }
 
+    fn refurnish_changed_workspaces(&mut self, change: SnapshotChange) -> Vec<(wire::Owner, wire::Workspace)> {
+        let mut refurnished = Vec::new();
+        for workspace in change.retry_workspaces {
+            let Some(stored) = self.workspace(&workspace).cloned() else {
+                continue;
+            };
+            let owner = stored.owner.clone();
+            match self.furnish(owner.clone(), translator::Caller { user_id: translator::UserId(0), process_id: translator::ProcessId(0) }, stored.furnish_request) {
+                wire::Output::Furnished(_) => refurnished.push((owner, workspace)),
+                wire::Output::Refused(refusal) => {
+                    self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
+                        workspace,
+                        refusal_kind: refusal.refusal_kind(),
+                    })));
+                }
+                _ => {}
+            }
+        }
+        refurnished
+    }
+
+    fn recover_one(&mut self, workspace: &wire::Workspace) -> Option<wire::Output> {
+        let stored = self.workspace(workspace)?.clone();
+        let response = self.emit_effect(emission::InspectionRequest {
+            workspace: workspace.clone(),
+            publication_identity: emission::PublicationIdentity {
+                generation_id: stored.publication_option.as_ref()?.generation_id.clone(),
+                publication_revision: stored.publication_option.as_ref()?.intended_publication.0,
+            },
+            layout: stored.layout.clone(),
+        });
+        match response {
+            emission::Inspecting::Inspected(inspection) if inspection.workspace == *workspace => {
+                match self.core.recover_publication(&inspection) {
+                    Ok(RecoveryOutcome::Finalized(furnished)) => {
+                        let previous = self.memory.clone();
+                        if let Some(record) = self.workspace_mut(workspace) {
+                            if let Some(previous) = record.furnished_workspace_option.take() {
+                                record.successful_generation_vector.push(SuccessfulGeneration {
+                                    generation_id: previous.generation_id,
+                                    publication_revision: previous.publication_revision,
+                                });
+                            }
+                            record.furnished_workspace_option = Some(furnished.clone());
+                            record.repository_state_vector = record
+                                .publication_option
+                                .as_ref()
+                                .map(|pending| pending.repository_states.0.clone())
+                                .unwrap_or_default();
+                            record.publication_option = None;
+                        }
+                        if self.persist().is_err() {
+                            self.memory = previous;
+                            if let Ok(core) = self.memory.rebuild_core() {
+                                self.core = core;
+                            }
+                            let failure = wire::MatrixAfterPublication {
+                                workspace: workspace.clone(),
+                                generation_id: furnished.generation_id,
+                                publication_revision: furnished.publication_revision,
+                                matrix_failure: MemoryError::Unavailable.matrix_failure(
+                                    wire::MatrixOperation::CompletingPublication,
+                                ),
+                            };
+                            self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::MatrixAfterPublication(failure.clone())));
+                            return Some(wire::Output::MatrixAfterPublication(failure));
+                        }
+                        self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::Furnished(furnished.clone())));
+                        self.clean_after_success(&furnished);
+                        Some(wire::Output::Furnished(furnished))
+                    }
+                    Ok(RecoveryOutcome::Retry) => {
+                        stored.publication_option.map(|pending| self.publish(pending))
+                    }
+                    Err(_) => Some(wire::Output::Refused(workspace.clone().file_refusal())),
+                }
+            }
+            emission::Inspecting::Refused(refusal) if refusal.workspace == *workspace => {
+                Some(wire::Output::Refused(wire::Refusal::File(refusal.file_failure())))
+            }
+            _ => Some(wire::Output::Refused(wire::Refusal::NotReady)),
+        }
+    }
+
+    fn retry_pending_events(&mut self) {
+        let workspaces: Vec<_> = self
+            .memory
+            .workspaces
+            .iter()
+            .filter(|record| record.publication_option.is_some())
+            .map(|record| record.furnish_request.workspace.clone())
+            .collect();
+        for workspace in workspaces {
+            let owner = self.workspace(&workspace).map(|record| record.owner.clone());
+            if let Some(response) = self.recover_one(&workspace) {
+                if let (wire::Output::Refused(refusal), Some(owner)) = (response, owner) {
+                    self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
+                        workspace,
+                        refusal_kind: refusal.refusal_kind(),
+                    })));
+                }
+            }
+        }
+    }
+
+    fn maintain_workspaces(&mut self) {
+        let furnished: Vec<_> = self
+            .memory
+            .workspaces
+            .iter()
+            .filter(|record| record.publication_option.is_none())
+            .filter_map(|record| record.furnished_workspace_option.clone())
+            .collect();
+        for workspace in furnished {
+            self.clean_after_success(&workspace);
+        }
+    }
+}
+
+/// A Daemon that cleans the generations a workspace no longer keeps.
+trait GenerationCleaning {
+    /// Starts the cleanup of the next generation a furnished workspace may drop, or retries one already begun.
+    fn clean_after_success(&mut self, furnished: &wire::FurnishedWorkspace);
+
+    /// The earlier generations a workspace may drop under the retention policy, none of them pending.
+    fn cleanup_candidates(&self, workspace: &wire::Workspace) -> Vec<SuccessfulGeneration>;
+
+    /// Carries one cleanup to the translator and records its outcome.
+    fn run_cleanup(&mut self, maintenance: CleanupMaintenance);
+
+    /// Retries each cleanup left unfinished.
+    fn retry_cleanup_maintenance(&mut self);
+
+    /// Retries a workspace's unfinished cleanup, or drops it once its generation is no longer removable.
+    fn retry_cleanup_workspace(&mut self, workspace: &wire::Workspace);
+}
+
+impl<E: EmissionPort, M: MemoryStore> GenerationCleaning for Daemon<E, M> {
     fn clean_after_success(&mut self, furnished: &wire::FurnishedWorkspace) {
         if self
             .workspace(&furnished.workspace)
@@ -3363,242 +3838,6 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
     }
 
-    fn recover_one(&mut self, workspace: &wire::Workspace) -> Option<wire::Output> {
-        let stored = self.workspace(workspace)?.clone();
-        let response = self.emit_effect(emission::InspectionRequest {
-            workspace: workspace.clone(),
-            publication_identity: emission::PublicationIdentity {
-                generation_id: stored.publication_option.as_ref()?.generation_id.clone(),
-                publication_revision: stored.publication_option.as_ref()?.intended_publication.0,
-            },
-            layout: stored.layout.clone(),
-        });
-        match response {
-            emission::Inspecting::Inspected(inspection) if inspection.workspace == *workspace => {
-                match self.core.recover_publication(&inspection) {
-                    Ok(RecoveryOutcome::Finalized(furnished)) => {
-                        let previous = self.memory.clone();
-                        if let Some(record) = self.workspace_mut(workspace) {
-                            if let Some(previous) = record.furnished_workspace_option.take() {
-                                record.successful_generation_vector.push(SuccessfulGeneration {
-                                    generation_id: previous.generation_id,
-                                    publication_revision: previous.publication_revision,
-                                });
-                            }
-                            record.furnished_workspace_option = Some(furnished.clone());
-                            record.repository_state_vector = record
-                                .publication_option
-                                .as_ref()
-                                .map(|pending| pending.repository_states.0.clone())
-                                .unwrap_or_default();
-                            record.publication_option = None;
-                        }
-                        if self.persist().is_err() {
-                            self.memory = previous;
-                            if let Ok(core) = rebuild_core(&self.memory) {
-                                self.core = core;
-                            }
-                            let failure = wire::MatrixAfterPublication {
-                                workspace: workspace.clone(),
-                                generation_id: furnished.generation_id,
-                                publication_revision: furnished.publication_revision,
-                                matrix_failure: matrix_failure(
-                                    wire::MatrixOperation::CompletingPublication,
-                                    MemoryError::Unavailable,
-                                ),
-                            };
-                            self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::MatrixAfterPublication(failure.clone())));
-                            return Some(wire::Output::MatrixAfterPublication(failure));
-                        }
-                        self.event(stored.owner.clone(), Frame::Changed(wire::Furnishing::Furnished(furnished.clone())));
-                        self.clean_after_success(&furnished);
-                        Some(wire::Output::Furnished(furnished))
-                    }
-                    Ok(RecoveryOutcome::Retry) => {
-                        stored.publication_option.map(|pending| self.publish(pending))
-                    }
-                    Err(_) => Some(wire::Output::Refused(file_refusal(workspace.clone()))),
-                }
-            }
-            emission::Inspecting::Refused(refusal) if refusal.workspace == *workspace => {
-                Some(wire::Output::Refused(wire::Refusal::File(refusal.file_failure())))
-            }
-            _ => Some(wire::Output::Refused(wire::Refusal::NotReady)),
-        }
-    }
-
-    fn apply_snapshot(&mut self, snapshot: emission::SourceSnapshot) {
-        let previous = self.memory.clone();
-        let repository = snapshot.repository.clone();
-        let revision = snapshot.source_revision.clone();
-        let change = match self.core.observe(snapshot.clone().into()) {
-            Ok(change) => change,
-            Err(_) => {
-                self.watch_failures.push(watch_unavailable(
-                    repository,
-                    Some(revision),
-                ));
-                return;
-            }
-        };
-        if let Some(stored) = self.repository_mut(&repository) {
-            stored.source_snapshot = snapshot;
-        }
-        if self.persist().is_err() {
-            self.memory = previous;
-            if let Ok(core) = rebuild_core(&self.memory) {
-                self.core = core;
-            }
-            return;
-        }
-        let changed_modules = wire::ChangedModules(change.changed.clone());
-        let refurnished = self.refurnish_changed_workspaces(change);
-        if !changed_modules.0.is_empty() {
-            self.announce_source_change(repository, changed_modules, refurnished);
-        }
-    }
-
-    /// A source's main moved: each owner the source or a workspace furnished
-    /// again belongs to is told what changed, and which of its workspaces
-    /// were furnished again.
-    fn announce_source_change(
-        &mut self,
-        repository: wire::Repository,
-        changed_modules: wire::ChangedModules,
-        refurnished: Vec<(wire::Owner, wire::Workspace)>,
-    ) {
-        let mut owners: Vec<wire::Owner> = self
-            .memory
-            .repositories
-            .iter()
-            .filter(|stored| stored.source_snapshot.repository == repository)
-            .map(|stored| stored.owner.clone())
-            .collect();
-        for (owner, _) in &refurnished {
-            if !owners.iter().any(|known| same_owner(known, owner)) {
-                owners.push(owner.clone());
-            }
-        }
-        for owner in owners {
-            let workspaces = refurnished
-                .iter()
-                .filter(|(refurnished_owner, _)| same_owner(refurnished_owner, &owner))
-                .map(|(_, workspace)| workspace.clone())
-                .collect();
-            let change = wire::SourceChange {
-                repository: repository.clone(),
-                changed_modules: changed_modules.clone(),
-                refurnished_workspaces: wire::RefurnishedWorkspaces(workspaces),
-            };
-            self.event(owner, Frame::Changed(wire::Furnishing::Changed(change)));
-        }
-    }
-
-    /// Furnishes again each workspace a change touched, and answers those
-    /// furnished, with their owners.
-    fn refurnish_changed_workspaces(&mut self, change: SnapshotChange) -> Vec<(wire::Owner, wire::Workspace)> {
-        let mut refurnished = Vec::new();
-        for workspace in change.retry_workspaces {
-            let Some(stored) = self.workspace(&workspace).cloned() else {
-                continue;
-            };
-            let owner = stored.owner.clone();
-            match self.furnish(owner.clone(), translator::Caller { user_id: translator::UserId(0), process_id: translator::ProcessId(0) }, stored.furnish_request) {
-                wire::Output::Furnished(_) => refurnished.push((owner, workspace)),
-                wire::Output::Refused(refusal) => {
-                    self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
-                        workspace,
-                        refusal_kind: refusal_kind(&refusal),
-                    })));
-                }
-                _ => {}
-            }
-        }
-        refurnished
-    }
-
-    pub fn subscribe(&mut self, owner: wire::Owner) -> Result<Subscription, wire::Refusal> {
-        let capacity = self.memory.configuration.subscriber_capacity_option.map_or(0, |capacity| capacity.0);
-        if self.subscribers.len() as i64 >= capacity {
-            return Err(wire::Refusal::SubscriberCapacityReached(capacity));
-        }
-        let id = self.next_subscriber;
-        let Some(next_subscriber) = id.checked_add(1) else {
-            return Err(matrix_refusal(wire::MatrixOperation::Recording));
-        };
-        let opened = Frame::Opened(wire::Workspaces(self.state(&owner)));
-        let Some(initial) = self.next_event(owner.clone(), opened) else {
-            return Err(matrix_refusal(wire::MatrixOperation::Recording));
-        };
-        self.next_subscriber = next_subscriber;
-        self.subscribers.insert(
-            id,
-            Subscriber {
-                owner,
-                after: initial.sequence,
-            },
-        );
-        if self.persist().is_err() {
-            self.subscribers.remove(&id);
-            self.memory.next_event_sequence = initial.sequence;
-            self.next_subscriber = id;
-            return Err(matrix_refusal(wire::MatrixOperation::Recording));
-        }
-        Ok(Subscription { id, initial })
-    }
-
-    fn state(&self, owner: &wire::Owner) -> Vec<wire::FurnishedWorkspace> {
-        let mut furnished: Vec<_> = self
-            .memory
-            .workspaces
-            .iter()
-            .filter(|workspace| same_owner(&workspace.owner, owner))
-            .filter_map(|workspace| workspace.furnished_workspace_option.clone())
-            .collect();
-        furnished.sort_by_key(|value| value.workspace.0 .0.clone());
-        furnished
-    }
-
-    fn event(&mut self, owner: wire::Owner, frame: Frame) {
-        let Some(event) = self.next_event(owner, frame) else {
-            return;
-        };
-        if self.persist().is_ok() {
-            let sequence = event.sequence;
-            self.events.push(event);
-            self.announced.send_replace(sequence);
-        } else {
-            self.memory.next_event_sequence -= 1;
-        }
-    }
-
-    fn next_event(&mut self, owner: wire::Owner, frame: Frame) -> Option<Event> {
-        let sequence = self.memory.next_event_sequence;
-        self.memory.next_event_sequence = sequence.checked_add(1)?;
-        Some(Event { sequence, owner, frame })
-    }
-
-    fn retry_pending_events(&mut self) {
-        let workspaces: Vec<_> = self
-            .memory
-            .workspaces
-            .iter()
-            .filter(|record| record.publication_option.is_some())
-            .map(|record| record.furnish_request.workspace.clone())
-            .collect();
-        for workspace in workspaces {
-            let owner = self.workspace(&workspace).map(|record| record.owner.clone());
-            if let Some(response) = self.recover_one(&workspace) {
-                if let (wire::Output::Refused(refusal), Some(owner)) = (response, owner) {
-                    self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
-                        workspace,
-                        refusal_kind: refusal_kind(&refusal),
-                    })));
-                }
-            }
-        }
-    }
-
     fn retry_cleanup_maintenance(&mut self) {
         let workspaces: Vec<_> = self
             .memory
@@ -3608,19 +3847,6 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .collect();
         for workspace in workspaces {
             self.retry_cleanup_workspace(&workspace);
-        }
-    }
-
-    fn maintain_workspaces(&mut self) {
-        let furnished: Vec<_> = self
-            .memory
-            .workspaces
-            .iter()
-            .filter(|record| record.publication_option.is_none())
-            .filter_map(|record| record.furnished_workspace_option.clone())
-            .collect();
-        for workspace in furnished {
-            self.clean_after_success(&workspace);
         }
     }
 
@@ -3657,25 +3883,47 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             }
         }
     }
+}
 
-    fn persist(&mut self) -> Result<(), MemoryError> {
-        self.store.store(&self.memory)
-    }
+/// A Daemon that decides which owners it admits.
+trait OwnerChecking {
+    /// Whether an owner is the Nexus login or a configured peer.
+    fn owner_allowed(&self, owner: &wire::Owner) -> bool;
+}
 
-    pub fn direct_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
-        peer_owner(&self.memory.configuration.ordinary_peers.0, caller)
-    }
-
-    pub fn login_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
-        let owner = wire::Owner::Login(caller.user_id);
-        self.owner_allowed(&owner).then_some(owner)
-    }
-
+impl<E: EmissionPort, M: MemoryStore> OwnerChecking for Daemon<E, M> {
     fn owner_allowed(&self, owner: &wire::Owner) -> bool {
         match owner {
             wire::Owner::Login(_) => owner == &self.memory.owner,
             wire::Owner::Peer(peer_id) => self.memory.configuration.ordinary_peers.0 .0.iter().any(|peer| &peer.peer_id == peer_id),
         }
+    }
+}
+
+/// A Daemon that keeps its memory image in the Matrix.
+trait MatrixKeeping {
+    /// Stores the memory image in the Matrix.
+    fn persist(&mut self) -> Result<(), MemoryError>;
+
+    /// The registered source of a repository.
+    fn repository(&self, repository: &wire::Repository) -> Option<&Source>;
+
+    /// The registered source of a repository, for change.
+    fn repository_mut(&mut self, repository: &wire::Repository) -> Option<&mut Source>;
+
+    /// The recorded state of a workspace.
+    fn workspace(&self, workspace: &wire::Workspace) -> Option<&WorkspaceState>;
+
+    /// The recorded state of a workspace, for change.
+    fn workspace_mut(&mut self, workspace: &wire::Workspace) -> Option<&mut WorkspaceState>;
+
+    /// Orders the registered sources and workspaces by their paths.
+    fn sort(&mut self);
+}
+
+impl<E: EmissionPort, M: MemoryStore> MatrixKeeping for Daemon<E, M> {
+    fn persist(&mut self) -> Result<(), MemoryError> {
+        self.store.store(&self.memory)
     }
 
     fn repository(&self, repository: &wire::Repository) -> Option<&Source> {

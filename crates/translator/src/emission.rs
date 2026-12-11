@@ -1,7 +1,7 @@
 //! What the translator does in the world when the Nexus asks: one emission
 //! attempt, done under the translator settings the attempt carries.
 
-use crate::configuration::TranslatorConfiguration;
+use crate::configuration::{Following as _, SettingsReading as _, TranslatorConfiguration};
 use crate::generated::ConfigurationFault;
 use emission_belief_nexus as emission;
 use emission_belief_nexus::{Executing as _, FileEmission};
@@ -32,7 +32,7 @@ trait Executing {
 
 impl Executing for emission::EmissionAttempt {
     fn outcome(self) -> Result<emission::EmissionAttemptOutcome, ConfigurationFault> {
-        let configuration = TranslatorConfiguration::from_snapshot(&self.translator_configuration)?;
+        let configuration = TranslatorConfiguration::try_from(&self.translator_configuration)?;
         if configuration.revision() != Some(&self.configuration_revision) {
             return Err(ConfigurationFault(
                 "emission attempt revision does not match its snapshot".into(),
@@ -42,7 +42,7 @@ impl Executing for emission::EmissionAttempt {
             ConfigurationFault("emission attempt is awaiting Git executable".into())
         })?;
         let executor =
-            FileEmission::new(std::path::PathBuf::from(git)).map_err(ConfigurationFault)?;
+            FileEmission::try_from(std::path::PathBuf::from(git)).map_err(ConfigurationFault)?;
         Ok(emission::EmissionAttemptOutcome {
             configuration_revision: self.configuration_revision,
             outcome: executor.execute(self.emission),

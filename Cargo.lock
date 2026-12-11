@@ -16,7 +16,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "belief-nexus-core"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "emission-belief-nexus",
  "meta-signal-belief-nexus",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-daemon"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "belief-nexus-core",
  "belief-nexus-wire",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-translator"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "belief-nexus-wire",
  "datom-codec",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-wire"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "datom-codec",
  "meta-signal-belief-nexus",
@@ -249,7 +249,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emission-belief-nexus"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "datom-codec",
  "meta-signal-belief-nexus",

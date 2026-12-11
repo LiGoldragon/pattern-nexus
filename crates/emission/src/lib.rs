@@ -358,7 +358,7 @@ impl nexus_exchange::LaneFailing for EmissionAnswer {
 mod file_failure;
 pub use file_failure::ReportingFileFailure;
 pub mod module_text;
-use module_text::FrontMatter;
+use module_text::{FrontMatter, ModuleText};
 use signal::{ByteViewable as _, Restorable as _, Signal, Signalizable as _};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -379,13 +379,25 @@ pub struct FileEmission {
     git_executable: PathBuf,
 }
 
-impl FileEmission {
-    pub fn new(git_executable: PathBuf) -> Result<Self, String> {
+impl TryFrom<PathBuf> for FileEmission {
+    type Error = String;
+
+    fn try_from(git_executable: PathBuf) -> Result<Self, Self::Error> {
         if git_executable.as_os_str().is_empty() { return Err("git executable must be named".into()); }
         Ok(Self { git_executable })
     }
+}
 
+/// A file emission reading one repository's committed main.
+trait SourceReading {
+    /// Reads the repository's committed main as one snapshot, or refuses as the source does.
+    fn snapshot_result(
+        &self,
+        repository: signal_belief_nexus::Repository,
+    ) -> Result<SourceSnapshot, SourceRefusal>;
+}
 
+impl SourceReading for FileEmission {
     fn snapshot_result(
         &self,
         repository: signal_belief_nexus::Repository,
@@ -425,7 +437,7 @@ impl FileEmission {
         let revision = String::from_utf8(revision)
             .ok()
             .map(|value| value.trim().to_owned())
-            .filter(|value| is_git_object_id(value))
+            .filter(|value| value.is_git_object_id())
             .ok_or_else(|| SourceRefusal {
                 repository: repository.clone(),
                 source_operation: SourceOperation::ReadingMain,
@@ -446,7 +458,7 @@ impl FileEmission {
                 source_operation: SourceOperation::ReadingTree,
                 source_evidence: SourceEvidence::RevisionUnavailable,
             })?;
-            let Some(module_name) = module_name_from_path(path) else { continue };
+            let Some(module_name) = path.module_name_from_path() else { continue };
             let object = format!("{revision}:{path}");
             let content = self
                 .git_bytes(&root, [OsStr::new("show"), OsStr::new(&object)])
@@ -461,7 +473,7 @@ impl FileEmission {
                 source_evidence: SourceEvidence::RevisionUnavailable,
             })?;
             let relative_path = signal_belief_nexus::RelativePath(path.into());
-            let placement_option = placement_from_frontmatter(&content, &module_name, &relative_path)
+            let placement_option = ModuleText::from(content.as_str()).placement_from_frontmatter(&module_name, &relative_path)
                 .map_err(|invalid| SourceRefusal {
                     repository: repository.clone(),
                     source_operation: SourceOperation::ReadingTree,
@@ -481,7 +493,24 @@ impl FileEmission {
             module_source_vector: modules,
         })
     }
+}
 
+/// A file emission running its Git executable.
+trait GitRunning {
+    /// Runs Git in a root with arguments known at compile time and answers its output.
+    fn git<const N: usize>(&self, root: &Path, args: [&str; N]) -> Result<Vec<u8>, signal_belief_nexus::Diagnostic>;
+
+    /// Runs Git in a root with arguments and answers its output.
+    fn git_bytes<I, S>(&self, root: &Path, args: I) -> Result<Vec<u8>, signal_belief_nexus::Diagnostic>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>;
+
+    /// The diagnostic of a Git run that did not succeed.
+    fn diagnostic(&self, status: Option<i64>, text: String) -> signal_belief_nexus::Diagnostic;
+}
+
+impl GitRunning for FileEmission {
     fn git<const N: usize>(&self, root: &Path, args: [&str; N]) -> Result<Vec<u8>, signal_belief_nexus::Diagnostic> {
         self.git_bytes(root, args.map(OsStr::new))
     }
@@ -511,51 +540,55 @@ impl FileEmission {
             string: text,
         }
     }
+}
 
+/// A file emission writing one publication.
+trait PublicationWriting {
+    /// Replaces the workspace's owned publication, or refuses with the evidence.
+    fn publish_result(&self, publication: &Publication) -> Result<PublicationState, PublicationRefusal>;
+}
+
+impl PublicationWriting for FileEmission {
     fn publish_result(&self, publication: &Publication) -> Result<PublicationState, PublicationRefusal> {
         let workspace = PathBuf::from(&((publication.workspace.0).0));
         let operation = PublicationOperation::StagingGeneration;
         let paths = PublicationPaths::new(&workspace, &publication.workspace_image.layout)
-            .map_err(|evidence| publication_refusal(publication, operation.clone(), evidence))?;
+            .map_err(|evidence| evidence.publication_refusal(publication, operation.clone()))?;
         paths.prevalidate(publication)
-            .map_err(|evidence| publication_refusal(publication, operation.clone(), evidence))?;
+            .map_err(|evidence| evidence.publication_refusal(publication, operation.clone()))?;
         let identity = publication.identity();
         let existing = paths.resolve_publication(&identity, &publication.workspace)?;
         let intended_manifest = publication.manifest();
         if existing.as_ref().is_some_and(|value| value.manifest != intended_manifest) {
-            return Err(publication_refusal(publication, PublicationOperation::InspectingManifest, PublicationEvidence::ManifestMismatch));
+            return Err(PublicationEvidence::ManifestMismatch.publication_refusal(publication, PublicationOperation::InspectingManifest));
         }
 
         let current = paths.inspect_current(publication)?;
         let observed = current.as_ref().map(|(_, manifest)| manifest.intended_publication.0);
         if observed != publication.prior_publication.0 {
-            return Err(publication_refusal(
-                publication,
-                PublicationOperation::InspectingManifest,
-                PublicationEvidence::PriorRevisionMismatch(RevisionEvidence {
+            return Err(PublicationEvidence::PriorRevisionMismatch(RevisionEvidence {
                     expected_revision: ExpectedRevision(publication.prior_publication.0),
                     observed_revision: ObservedRevision(observed),
-                }),
-            ));
+                }).publication_refusal(publication, PublicationOperation::InspectingManifest));
         }
 
         fs::create_dir_all(&paths.generations)
             .and_then(|_| fs::create_dir_all(paths.settings.parent().expect("settings has parent")))
             .and_then(|_| fs::create_dir_all(paths.skills_link.parent().expect("skills has parent")))
-            .map_err(|error| publication_refusal(publication, operation.clone(), io_evidence(&paths.workspace, error)))?;
+            .map_err(|error| PublicationEvidence::io_evidence(&paths.workspace, error).publication_refusal(publication, operation.clone()))?;
 
         paths.prepare_capability_links(publication)
-            .map_err(|evidence| publication_refusal(publication, PublicationOperation::StagingGeneration, evidence))?;
+            .map_err(|evidence| evidence.publication_refusal(publication, PublicationOperation::StagingGeneration))?;
         paths.write_settings(publication)
-            .map_err(|evidence| publication_refusal(publication, PublicationOperation::StagingSettings, evidence))?;
+            .map_err(|evidence| evidence.publication_refusal(publication, PublicationOperation::StagingSettings))?;
 
         let generation = if let Some(existing) = existing {
             existing.path
         } else {
             let generation = paths.publication_directory(&identity)
-                .map_err(|evidence| publication_refusal(publication, operation.clone(), evidence))?;
+                .map_err(|evidence| evidence.publication_refusal(publication, operation.clone()))?;
             paths.stage_generation(publication, &generation, &intended_manifest)
-                .map_err(|evidence| publication_refusal(publication, operation.clone(), evidence))?;
+                .map_err(|evidence| evidence.publication_refusal(publication, operation.clone()))?;
             generation
         };
 
@@ -565,7 +598,6 @@ impl FileEmission {
             publication_identity: identity,
         })
     }
-
 }
 
 /// What the translator does with the emission it is sent: the one call that
@@ -640,7 +672,7 @@ impl Emittable<FileEmission> for CleanupRequest {
         let workspace = PathBuf::from(&((self.workspace.0).0));
         let paths = match PublicationPaths::new(&workspace, &self.layout) {
             Ok(paths) => paths,
-            Err(evidence) => return Cleaning::Refused(cleanup_failure(&self.workspace, evidence)),
+            Err(evidence) => return Cleaning::Refused(evidence.cleanup_failure(&self.workspace)),
         };
         match paths.cleanup(&self.publication_identity, &self.workspace) {
             Ok(cleanup_outcome) => Cleaning::Cleaned(CleanupState {
@@ -648,43 +680,77 @@ impl Emittable<FileEmission> for CleanupRequest {
                 publication_identity: self.publication_identity.clone(),
                 cleanup_outcome,
             }),
-            Err(evidence) => Cleaning::Refused(cleanup_failure(&self.workspace, evidence)),
+            Err(evidence) => Cleaning::Refused(evidence.cleanup_failure(&self.workspace)),
         }
     }
 }
 
-fn placement_from_frontmatter(
-    content: &str,
-    module_name: &signal_belief_nexus::ModuleName,
-    relative_path: &signal_belief_nexus::RelativePath,
-) -> Result<Option<signal_belief_nexus::Placement>, InvalidModule> {
-    let invalid = |invalid_placement| InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement };
-    let text = module_text::ModuleText::read(content);
-    let values = text.values("placement");
-    if values.len() > 1 {
-        return Err(invalid(InvalidPlacement::Duplicate));
-    }
-    // The belief repositories' spelling: the system prompt, or loaded on demand.
-    values
-        .first()
-        .map(|value| match *value {
-            "system" => Ok(signal_belief_nexus::Placement::SystemPrompt),
-            "on-demand" => Ok(signal_belief_nexus::Placement::Skills),
-            "" => Err(invalid(InvalidPlacement::NonScalar)),
-            value if matches!(value.as_bytes().first(), Some(b'[' | b'{' | b'|' | b'>')) => Err(invalid(InvalidPlacement::NonScalar)),
-            value => Err(invalid(InvalidPlacement::Unknown(value.into()))),
-        })
-        .transpose()
+/// A module's text read for the placement its front matter names.
+trait PlacementReading {
+    /// The placement the front matter names, or none; an invalid one is refused as an invalid module.
+    fn placement_from_frontmatter(
+        &self,
+        module_name: &signal_belief_nexus::ModuleName,
+        relative_path: &signal_belief_nexus::RelativePath,
+    ) -> Result<Option<signal_belief_nexus::Placement>, InvalidModule>;
 }
 
-impl Publication {
+impl PlacementReading for ModuleText<'_> {
+    fn placement_from_frontmatter(
+        &self,
+        module_name: &signal_belief_nexus::ModuleName,
+        relative_path: &signal_belief_nexus::RelativePath,
+    ) -> Result<Option<signal_belief_nexus::Placement>, InvalidModule> {
+        let invalid = |invalid_placement| InvalidModule { module_name: module_name.clone(), relative_path: relative_path.clone(), invalid_placement };
+        let values = self.values("placement");
+        if values.len() > 1 {
+            return Err(invalid(InvalidPlacement::Duplicate));
+        }
+        // The belief repositories' spelling: the system prompt, or loaded on demand.
+        values
+            .first()
+            .map(|value| match *value {
+                "system" => Ok(signal_belief_nexus::Placement::SystemPrompt),
+                "on-demand" => Ok(signal_belief_nexus::Placement::Skills),
+                "" => Err(invalid(InvalidPlacement::NonScalar)),
+                value if matches!(value.as_bytes().first(), Some(b'[' | b'{' | b'|' | b'>')) => Err(invalid(InvalidPlacement::NonScalar)),
+                value => Err(invalid(InvalidPlacement::Unknown(value.into()))),
+            })
+            .transpose()
+    }
+}
+
+/// What identifies a publication.
+trait Identified {
+    /// The identity of the publication: its generation and its revision.
+    fn identity(&self) -> PublicationIdentity;
+}
+
+impl Identified for Publication {
     fn identity(&self) -> PublicationIdentity {
         PublicationIdentity {
             generation_id: self.generation_id.clone(),
             publication_revision: self.intended_publication.0,
         }
     }
+}
 
+impl Identified for PublicationManifest {
+    fn identity(&self) -> PublicationIdentity {
+        PublicationIdentity {
+            generation_id: self.generation_id.clone(),
+            publication_revision: self.intended_publication.0,
+        }
+    }
+}
+
+/// A publication's manifest.
+pub trait Manifesting {
+    /// The manifest a publication intends to leave in its generation.
+    fn manifest(&self) -> PublicationManifest;
+}
+
+impl Manifesting for Publication {
     fn manifest(&self) -> PublicationManifest {
         PublicationManifest {
             generation_id: self.generation_id.clone(),
@@ -692,15 +758,6 @@ impl Publication {
             repository_states: self.repository_states.clone(),
             found_modules: self.found_modules.clone(),
             missing_modules: self.missing_modules.clone(),
-        }
-    }
-}
-
-impl PublicationManifest {
-    fn identity(&self) -> PublicationIdentity {
-        PublicationIdentity {
-            generation_id: self.generation_id.clone(),
-            publication_revision: self.intended_publication.0,
         }
     }
 }
@@ -734,19 +791,25 @@ struct PublicationPaths {
     skills_link: PathBuf,
 }
 
-impl PublicationPaths {
+/// Publication paths opened in a workspace.
+trait PublicationOpening: Sized {
+    /// Opens the paths of a workspace under a layout, refusing a workspace that is not a plain directory.
+    fn new(workspace: &Path, layout: &meta_signal_belief_nexus::Layout) -> Result<Self, PublicationEvidence>;
+}
+
+impl PublicationOpening for PublicationPaths {
     fn new(workspace: &Path, layout: &meta_signal_belief_nexus::Layout) -> Result<Self, PublicationEvidence> {
         if !workspace.is_dir()
             || fs::symlink_metadata(workspace).map(|metadata| metadata.file_type().is_symlink()).unwrap_or(true)
         {
             return Err(PublicationEvidence::DestinationUnavailable(AbsolutePath(workspace.to_string_lossy().into_owned())));
         }
-        let owned_rel = safe_relative(&((layout.owned_root.0).0))?;
-        let generations_rel = safe_relative(&((layout.generations_directory.0).0))?;
-        let current_rel = safe_relative(&((layout.current_link.0).0))?;
-        let settings_rel = safe_relative(&((layout.settings_file.0).0))?;
-        let instructions_rel = safe_relative(&((layout.instructions_file.0).0))?;
-        let skills_rel = safe_relative(&((layout.skills_directory.0).0))?;
+        let owned_rel = ((layout.owned_root.0).0).safe_relative()?;
+        let generations_rel = ((layout.generations_directory.0).0).safe_relative()?;
+        let current_rel = ((layout.current_link.0).0).safe_relative()?;
+        let settings_rel = ((layout.settings_file.0).0).safe_relative()?;
+        let instructions_rel = ((layout.instructions_file.0).0).safe_relative()?;
+        let skills_rel = ((layout.skills_directory.0).0).safe_relative()?;
         let owned = workspace.join(owned_rel);
         Ok(Self {
             workspace: workspace.to_owned(),
@@ -758,35 +821,46 @@ impl PublicationPaths {
             owned,
         })
     }
+}
 
+/// Publication paths validating what a publication would write.
+trait PublicationValidating {
+    /// Checks that the publication would stay within the workspace's owned paths.
+    fn prevalidate(&self, publication: &Publication) -> Result<(), PublicationEvidence>;
+
+    /// Checks that a generation id is one plain path component.
+    fn validate_generation(&self, generation: &signal_belief_nexus::GenerationId) -> Result<(), PublicationEvidence>;
+}
+
+impl PublicationValidating for PublicationPaths {
     fn prevalidate(&self, publication: &Publication) -> Result<(), PublicationEvidence> {
         for path in [&self.owned, &self.generations, &self.settings, &self.skills_link] {
-            ensure_no_ancestor_symlink(&self.workspace, path)?;
+            self.workspace.ensure_no_ancestor_symlink(path)?;
         }
         if let Ok(metadata) = fs::symlink_metadata(&self.owned) {
             if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(boundary(&self.workspace, &self.owned));
+                return Err(PublicationEvidence::boundary(&self.workspace, &self.owned));
             }
         }
         match publication.workspace_image.harness {
             signal_belief_nexus::Harness::Codex => if let Ok(metadata) = fs::symlink_metadata(&self.settings) {
-                if !metadata.is_file() || metadata.file_type().is_symlink() { return Err(boundary(&self.workspace, &self.settings)); }
+                if !metadata.is_file() || metadata.file_type().is_symlink() { return Err(PublicationEvidence::boundary(&self.workspace, &self.settings)); }
             },
             signal_belief_nexus::Harness::Claude => if let Ok(metadata) = fs::symlink_metadata(&self.settings) {
-                if !metadata.file_type().is_symlink() || fs::read_link(&self.settings).ok().as_deref() != Some(self.current.join(&self.instructions).as_path()) { return Err(boundary(&self.workspace, &self.settings)); }
+                if !metadata.file_type().is_symlink() || fs::read_link(&self.settings).ok().as_deref() != Some(self.current.join(&self.instructions).as_path()) { return Err(PublicationEvidence::boundary(&self.workspace, &self.settings)); }
             },
         }
         if let Ok(metadata) = fs::symlink_metadata(&self.skills_link) {
             let expected = match publication.workspace_image.harness { signal_belief_nexus::Harness::Codex => PathBuf::from("../.belief/current/skills"), signal_belief_nexus::Harness::Claude => self.current.join("skills") };
             if !metadata.file_type().is_symlink() || fs::read_link(&self.skills_link).ok().as_deref() != Some(expected.as_path()) {
-                return Err(boundary(&self.workspace, &self.skills_link));
+                return Err(PublicationEvidence::boundary(&self.workspace, &self.skills_link));
             }
         }
         let _ = self.rendered_settings(publication)?;
         let publication_directory = self.publication_directory(&publication.identity())?;
         let mut skill_paths = Vec::new();
         for skill in &publication.workspace_image.skill_file_vector {
-            let relative = safe_relative(&skill.relative_path.0)?;
+            let relative = skill.relative_path.0.safe_relative()?;
             if skill_paths.iter().any(|existing: &PathBuf|
                 relative.starts_with(existing) || existing.starts_with(&relative))
             {
@@ -795,7 +869,7 @@ impl PublicationPaths {
             skill_paths.push(relative.clone());
             let candidate = publication_directory.join("skills").join(relative);
             if !candidate.starts_with(&self.generations) {
-                return Err(boundary(&self.generations, &candidate));
+                return Err(PublicationEvidence::boundary(&self.generations, &candidate));
             }
         }
         let _ = self.legacy_directory(&publication.generation_id)?;
@@ -804,11 +878,25 @@ impl PublicationPaths {
 
     fn validate_generation(&self, generation: &signal_belief_nexus::GenerationId) -> Result<(), PublicationEvidence> {
         if generation.0.is_empty() || generation.0.contains('/') || generation.0.contains('\\') || generation.0 == "." || generation.0 == ".." {
-            return Err(boundary(&self.generations, &self.generations.join(&generation.0)));
+            return Err(PublicationEvidence::boundary(&self.generations, &self.generations.join(&generation.0)));
         }
         Ok(())
     }
+}
 
+/// Publication paths addressing generations.
+trait PublicationAddressing {
+    /// The directory a generation had before publications were addressed by revision.
+    fn legacy_directory(&self, generation: &signal_belief_nexus::GenerationId) -> Result<PathBuf, PublicationEvidence>;
+
+    /// The directory name of a publication: its revision and its generation id in hex.
+    fn publication_component(&self, identity: &PublicationIdentity) -> Result<String, PublicationEvidence>;
+
+    /// The directory of a publication under the generations directory.
+    fn publication_directory(&self, identity: &PublicationIdentity) -> Result<PathBuf, PublicationEvidence>;
+}
+
+impl PublicationAddressing for PublicationPaths {
     fn legacy_directory(&self, generation: &signal_belief_nexus::GenerationId) -> Result<PathBuf, PublicationEvidence> {
         self.validate_generation(generation)?;
         Ok(self.generations.join(&generation.0))
@@ -817,7 +905,7 @@ impl PublicationPaths {
     fn publication_component(&self, identity: &PublicationIdentity) -> Result<String, PublicationEvidence> {
         self.validate_generation(&identity.generation_id)?;
         if identity.publication_revision.0 <= 0 {
-            return Err(boundary(&self.generations, &self.generations.join(identity.publication_revision.0.to_string())));
+            return Err(PublicationEvidence::boundary(&self.generations, &self.generations.join(identity.publication_revision.0.to_string())));
         }
         let mut hex = String::with_capacity(identity.generation_id.0.len() * 2);
         for byte in identity.generation_id.0.as_bytes() {
@@ -830,17 +918,41 @@ impl PublicationPaths {
     fn publication_directory(&self, identity: &PublicationIdentity) -> Result<PathBuf, PublicationEvidence> {
         Ok(self.generations.join(self.publication_component(identity)?))
     }
+}
 
+/// Publication paths inspecting what is published.
+trait PublicationInspecting {
+    /// Reads the manifest of one candidate directory, if it exists, and how it is addressed.
+    fn inspect_candidate(&self, path: &Path) -> Result<Option<(PublicationAddress, PublicationManifest)>, PublicationEvidence>;
+
+    /// Finds the one directory a publication identity is already published in, if any.
+    fn resolve_publication(
+        &self,
+        identity: &PublicationIdentity,
+        workspace: &signal_belief_nexus::Workspace,
+    ) -> Result<Option<ResolvedPublication>, PublicationRefusal>;
+
+    /// Reads the current publication, refusing a pointer and manifest that disagree.
+    fn inspect_current(&self, publication: &Publication) -> Result<Option<(PublicationIdentity, PublicationManifest)>, PublicationRefusal>;
+
+    /// Reads the current pointer and its manifest, trusting neither.
+    fn inspect_untrusted(
+        &self,
+        workspace: &signal_belief_nexus::Workspace,
+    ) -> Result<(Option<PublicationIdentity>, Option<PublicationManifest>), PublicationRefusal>;
+}
+
+impl PublicationInspecting for PublicationPaths {
     fn inspect_candidate(&self, path: &Path) -> Result<Option<(PublicationAddress, PublicationManifest)>, PublicationEvidence> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io_evidence(path, error)),
+            Err(error) => return Err(PublicationEvidence::io_evidence(path, error)),
         };
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(PublicationEvidence::ManifestMismatch);
         }
-        let manifest = read_manifest(&path.join("manifest.signal")).map_err(|_| PublicationEvidence::ManifestMismatch)?;
+        let manifest = PublicationManifest::read_manifest(&path.join("manifest.signal")).map_err(|_| PublicationEvidence::ManifestMismatch)?;
         let component = path.file_name().and_then(|value| value.to_str()).ok_or(PublicationEvidence::ManifestMismatch)?;
         let legacy = component == manifest.generation_id.0;
         let publication = component == self.publication_component(&manifest.identity())?;
@@ -857,8 +969,8 @@ impl PublicationPaths {
         identity: &PublicationIdentity,
         workspace: &signal_belief_nexus::Workspace,
     ) -> Result<Option<ResolvedPublication>, PublicationRefusal> {
-        let staging = |evidence| inspection_refusal(workspace, PublicationOperation::StagingGeneration, evidence);
-        let inspecting = |evidence| inspection_refusal(workspace, PublicationOperation::InspectingManifest, evidence);
+        let staging = |evidence: PublicationEvidence| evidence.inspection_refusal(workspace, PublicationOperation::StagingGeneration);
+        let inspecting = |evidence: PublicationEvidence| evidence.inspection_refusal(workspace, PublicationOperation::InspectingManifest);
         let legacy = self.legacy_directory(&identity.generation_id).map_err(staging)?;
         let publication = self.publication_directory(identity).map_err(staging)?;
         if legacy == publication {
@@ -887,24 +999,75 @@ impl PublicationPaths {
         }
     }
 
+    fn inspect_current(&self, publication: &Publication) -> Result<Option<(PublicationIdentity, PublicationManifest)>, PublicationRefusal> {
+        let (pointer, manifest) = self.inspect_untrusted(&publication.workspace)?;
+        match (pointer, manifest) {
+            (None, None) => Ok(None),
+            (Some(pointer), Some(manifest)) if pointer.generation_id == manifest.generation_id && pointer.publication_revision == manifest.intended_publication.0 => Ok(Some((pointer, manifest))),
+            _ => Err(PublicationEvidence::ManifestMismatch.publication_refusal(publication, PublicationOperation::InspectingManifest)),
+        }
+    }
+
+    fn inspect_untrusted(
+        &self,
+        workspace: &signal_belief_nexus::Workspace,
+    ) -> Result<(Option<PublicationIdentity>, Option<PublicationManifest>), PublicationRefusal> {
+        let target = match fs::read_link(&self.current) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+            Err(error) => return Err(PublicationEvidence::io_evidence(&self.current, error).inspection_refusal(workspace, PublicationOperation::InspectingPointer)),
+        };
+        let absolute = self.owned.join(&target);
+        let relative = absolute.strip_prefix(&self.generations)
+            .map_err(|_| PublicationEvidence::boundary(&self.generations, &absolute).inspection_refusal(workspace, PublicationOperation::InspectingPointer))?;
+        if relative.components().count() != 1 {
+            return Err(PublicationEvidence::boundary(&self.generations, &absolute).inspection_refusal(workspace, PublicationOperation::InspectingPointer));
+        }
+        let (_, manifest) = self.inspect_candidate(&absolute)
+            .map_err(|evidence| evidence.inspection_refusal(workspace, PublicationOperation::InspectingManifest))?
+            .ok_or_else(|| PublicationEvidence::ManifestMismatch.inspection_refusal(workspace, PublicationOperation::InspectingManifest))?;
+        let pointer = manifest.identity();
+        Ok((Some(pointer), Some(manifest)))
+    }
+}
+
+/// Publication paths staging and replacing a publication.
+trait PublicationStaging {
+    /// Makes the skills link and the Claude settings link where they are absent.
+    fn prepare_capability_links(&self, publication: &Publication) -> Result<(), PublicationEvidence>;
+
+    /// Writes the rendered settings, if they change anything.
+    fn write_settings(&self, publication: &Publication) -> Result<(), PublicationEvidence>;
+
+    /// The settings text the publication renders, or none when it changes nothing.
+    fn rendered_settings(&self, publication: &Publication) -> Result<Option<String>, PublicationEvidence>;
+
+    /// Writes a generation into a staging directory and renames it into place.
+    fn stage_generation(&self, publication: &Publication, generation: &Path, manifest: &PublicationManifest) -> Result<(), PublicationEvidence>;
+
+    /// Points the current link at a generation, if the prior revision still stands.
+    fn replace_current(&self, publication: &Publication, generation: &Path) -> Result<(), PublicationRefusal>;
+}
+
+impl PublicationStaging for PublicationPaths {
     fn prepare_capability_links(&self, publication: &Publication) -> Result<(), PublicationEvidence> {
         if self.skills_link.exists() || fs::symlink_metadata(&self.skills_link).is_ok() {
         } else {
             let target = match publication.workspace_image.harness { signal_belief_nexus::Harness::Codex => PathBuf::from("../.belief/current/skills"), signal_belief_nexus::Harness::Claude => self.current.join("skills") };
-            symlink(target, &self.skills_link).map_err(|error| io_evidence(&self.skills_link, error))?;
-            sync_parent(&self.skills_link).map_err(|error| io_evidence(&self.skills_link, error))?;
+            symlink(target, &self.skills_link).map_err(|error| PublicationEvidence::io_evidence(&self.skills_link, error))?;
+            self.skills_link.sync_parent().map_err(|error| PublicationEvidence::io_evidence(&self.skills_link, error))?;
         }
         if matches!(publication.workspace_image.harness, signal_belief_nexus::Harness::Claude)
             && !self.settings.exists() && fs::symlink_metadata(&self.settings).is_err() {
-            symlink(self.current.join(&self.instructions), &self.settings).map_err(|error| io_evidence(&self.settings, error))?;
-            sync_parent(&self.settings).map_err(|error| io_evidence(&self.settings, error))?;
+            symlink(self.current.join(&self.instructions), &self.settings).map_err(|error| PublicationEvidence::io_evidence(&self.settings, error))?;
+            self.settings.sync_parent().map_err(|error| PublicationEvidence::io_evidence(&self.settings, error))?;
         }
         Ok(())
     }
 
     fn write_settings(&self, publication: &Publication) -> Result<(), PublicationEvidence> {
         let Some(rendered) = self.rendered_settings(publication)? else { return Ok(()) };
-        atomic_file(&self.settings, rendered.as_bytes()).map_err(|error| io_evidence(&self.settings, error))
+        self.settings.atomic_file(rendered.as_bytes()).map_err(|error| PublicationEvidence::io_evidence(&self.settings, error))
     }
 
     fn rendered_settings(&self, publication: &Publication) -> Result<Option<String>, PublicationEvidence> {
@@ -912,7 +1075,7 @@ impl PublicationPaths {
         let existing = match fs::read_to_string(&self.settings) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(io_evidence(&self.settings, error)),
+            Err(error) => return Err(PublicationEvidence::io_evidence(&self.settings, error)),
         };
         let mut document = existing.parse::<toml_edit::DocumentMut>()
             .map_err(|_| PublicationEvidence::InvalidSettings)?;
@@ -942,24 +1105,24 @@ impl PublicationPaths {
         if fs::symlink_metadata(&staging).is_ok() {
             return Err(PublicationEvidence::PermissionDenied);
         }
-        fs::create_dir(&staging).map_err(|error| io_evidence(&staging, error))?;
+        fs::create_dir(&staging).map_err(|error| PublicationEvidence::io_evidence(&staging, error))?;
         let result = (|| {
             let instructions = staging.join(&self.instructions);
-            if let Some(parent) = instructions.parent() { fs::create_dir_all(parent).map_err(|error| io_evidence(parent, error))?; }
-            write_synced(&instructions, publication.workspace_image.content.0.as_bytes()).map_err(|error| io_evidence(&instructions, error))?;
+            if let Some(parent) = instructions.parent() { fs::create_dir_all(parent).map_err(|error| PublicationEvidence::io_evidence(parent, error))?; }
+            instructions.write_synced(publication.workspace_image.content.0.as_bytes()).map_err(|error| PublicationEvidence::io_evidence(&instructions, error))?;
             let skills = staging.join("skills");
-            fs::create_dir(&skills).map_err(|error| io_evidence(&skills, error))?;
+            fs::create_dir(&skills).map_err(|error| PublicationEvidence::io_evidence(&skills, error))?;
             for skill in &publication.workspace_image.skill_file_vector {
-                let relative = safe_relative(&skill.relative_path.0)?;
+                let relative = skill.relative_path.0.safe_relative()?;
                 let target = skills.join(relative);
-                if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|error| io_evidence(parent, error))?; }
-                write_synced(&target, skill.content.0.as_bytes()).map_err(|error| io_evidence(&target, error))?;
+                if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|error| PublicationEvidence::io_evidence(parent, error))?; }
+                target.write_synced(skill.content.0.as_bytes()).map_err(|error| PublicationEvidence::io_evidence(&target, error))?;
             }
             let archived = manifest.signalize().map_err(|_| PublicationEvidence::ManifestMismatch)?;
-            write_synced(&staging.join("manifest.signal"), archived.bytes()).map_err(|error| io_evidence(&staging, error))?;
-            sync_directory(&staging).map_err(|error| io_evidence(&staging, error))?;
-            fs::rename(&staging, generation).map_err(|error| io_evidence(generation, error))?;
-            sync_directory(&self.generations).map_err(|error| io_evidence(&self.generations, error))
+            staging.join("manifest.signal").write_synced(archived.bytes()).map_err(|error| PublicationEvidence::io_evidence(&staging, error))?;
+            staging.sync_directory().map_err(|error| PublicationEvidence::io_evidence(&staging, error))?;
+            fs::rename(&staging, generation).map_err(|error| PublicationEvidence::io_evidence(generation, error))?;
+            self.generations.sync_directory().map_err(|error| PublicationEvidence::io_evidence(&self.generations, error))
         })();
         if result.is_err() {
             // The staging name is owned and unreachable from current. Best-effort
@@ -972,59 +1135,36 @@ impl PublicationPaths {
     fn replace_current(&self, publication: &Publication, generation: &Path) -> Result<(), PublicationRefusal> {
         let observed = self.inspect_current(publication)?.map(|(_, manifest)| manifest.intended_publication.0);
         if observed != publication.prior_publication.0 {
-            return Err(publication_refusal(
-                publication,
-                PublicationOperation::ReplacingPointer,
-                PublicationEvidence::PriorRevisionMismatch(RevisionEvidence {
+            return Err(PublicationEvidence::PriorRevisionMismatch(RevisionEvidence {
                     expected_revision: ExpectedRevision(publication.prior_publication.0),
                     observed_revision: ObservedRevision(observed),
-                }),
-            ));
+                }).publication_refusal(publication, PublicationOperation::ReplacingPointer));
         }
         let relative = generation.strip_prefix(&self.owned)
-            .map_err(|_| publication_refusal(publication, PublicationOperation::ReplacingPointer, boundary(&self.owned, generation)))?;
+            .map_err(|_| PublicationEvidence::boundary(&self.owned, generation).publication_refusal(publication, PublicationOperation::ReplacingPointer))?;
         let address = self.publication_component(&publication.identity())
-            .map_err(|evidence| publication_refusal(publication, PublicationOperation::ReplacingPointer, evidence))?;
+            .map_err(|evidence| evidence.publication_refusal(publication, PublicationOperation::ReplacingPointer))?;
         let temporary = self.owned.join(format!(".current-{address}-{}", std::process::id()));
         symlink(relative, &temporary)
-            .map_err(|error| publication_refusal(publication, PublicationOperation::ReplacingPointer, io_evidence(&temporary, error)))?;
+            .map_err(|error| PublicationEvidence::io_evidence(&temporary, error).publication_refusal(publication, PublicationOperation::ReplacingPointer))?;
         fs::rename(&temporary, &self.current)
-            .map_err(|error| publication_refusal(publication, PublicationOperation::ReplacingPointer, io_evidence(&self.current, error)))?;
-        sync_directory(&self.owned)
-            .map_err(|error| publication_refusal(publication, PublicationOperation::ReplacingPointer, io_evidence(&self.owned, error)))
+            .map_err(|error| PublicationEvidence::io_evidence(&self.current, error).publication_refusal(publication, PublicationOperation::ReplacingPointer))?;
+        self.owned.sync_directory()
+            .map_err(|error| PublicationEvidence::io_evidence(&self.owned, error).publication_refusal(publication, PublicationOperation::ReplacingPointer))
     }
+}
 
-    fn inspect_current(&self, publication: &Publication) -> Result<Option<(PublicationIdentity, PublicationManifest)>, PublicationRefusal> {
-        let (pointer, manifest) = self.inspect_untrusted(&publication.workspace)?;
-        match (pointer, manifest) {
-            (None, None) => Ok(None),
-            (Some(pointer), Some(manifest)) if pointer.generation_id == manifest.generation_id && pointer.publication_revision == manifest.intended_publication.0 => Ok(Some((pointer, manifest))),
-            _ => Err(publication_refusal(publication, PublicationOperation::InspectingManifest, PublicationEvidence::ManifestMismatch)),
-        }
-    }
-
-    fn inspect_untrusted(
+/// Publication paths removing a superseded generation.
+trait PublicationCleaning {
+    /// Removes one owned generation that the current pointer no longer names, idempotently.
+    fn cleanup(
         &self,
+        target: &PublicationIdentity,
         workspace: &signal_belief_nexus::Workspace,
-    ) -> Result<(Option<PublicationIdentity>, Option<PublicationManifest>), PublicationRefusal> {
-        let target = match fs::read_link(&self.current) {
-            Ok(target) => target,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
-            Err(error) => return Err(inspection_refusal(workspace, PublicationOperation::InspectingPointer, io_evidence(&self.current, error))),
-        };
-        let absolute = self.owned.join(&target);
-        let relative = absolute.strip_prefix(&self.generations)
-            .map_err(|_| inspection_refusal(workspace, PublicationOperation::InspectingPointer, boundary(&self.generations, &absolute)))?;
-        if relative.components().count() != 1 {
-            return Err(inspection_refusal(workspace, PublicationOperation::InspectingPointer, boundary(&self.generations, &absolute)));
-        }
-        let (_, manifest) = self.inspect_candidate(&absolute)
-            .map_err(|evidence| inspection_refusal(workspace, PublicationOperation::InspectingManifest, evidence))?
-            .ok_or_else(|| inspection_refusal(workspace, PublicationOperation::InspectingManifest, PublicationEvidence::ManifestMismatch))?;
-        let pointer = manifest.identity();
-        Ok((Some(pointer), Some(manifest)))
-    }
+    ) -> Result<CleanupOutcome, PublicationEvidence>;
+}
 
+impl PublicationCleaning for PublicationPaths {
     fn cleanup(
         &self,
         target: &PublicationIdentity,
@@ -1037,131 +1177,208 @@ impl PublicationPaths {
         // immediately before the one exact removal and refuse its target.
         let current = self.inspect_untrusted(workspace).map_err(|refusal| refusal.publication_evidence)?.0;
         if current.as_ref() == Some(target) { return Err(PublicationEvidence::OwnedPointerMismatch); }
-        fs::remove_dir_all(&resolved.path).map_err(|error| io_evidence(&resolved.path, error))?;
-        sync_directory(&self.generations).map_err(|error| io_evidence(&self.generations, error))?;
+        fs::remove_dir_all(&resolved.path).map_err(|error| PublicationEvidence::io_evidence(&resolved.path, error))?;
+        self.generations.sync_directory().map_err(|error| PublicationEvidence::io_evidence(&self.generations, error))?;
         Ok(CleanupOutcome::Removed)
     }
 }
 
-fn cleanup_failure(workspace: &signal_belief_nexus::Workspace, evidence: PublicationEvidence) -> signal_belief_nexus::FileFailure {
-    signal_belief_nexus::FileFailure {
-        workspace: workspace.clone(),
-        file_operation: signal_belief_nexus::FileOperation::Cleaning,
-        file_evidence: evidence.into(),
+/// Text read as a path inside a workspace.
+trait RelativeSafety {
+    /// The text as a relative path of plain components, or the evidence it lies outside.
+    fn safe_relative(&self) -> Result<PathBuf, PublicationEvidence>;
+}
+
+impl RelativeSafety for str {
+    fn safe_relative(&self) -> Result<PathBuf, PublicationEvidence> {
+        let path = Path::new(self);
+        if path.as_os_str().is_empty() || path.is_absolute() || path.components().any(|part| !matches!(part, Component::Normal(_))) {
+            return Err(PublicationEvidence::OutsideBoundary(BoundaryEvidence {
+                boundary_root: BoundaryRoot(AbsolutePath(".".into())),
+                boundary_candidate: BoundaryCandidate(AbsolutePath(self.into())),
+            }));
+        }
+        Ok(path.to_owned())
     }
 }
 
-fn module_name_from_path(path: &str) -> Option<signal_belief_nexus::ModuleName> {
-    let mut parts = path.split('/');
-    let kind = match parts.next()? {
-        "spirit" => signal_belief_nexus::Kind::Spirit,
-        "intent" => signal_belief_nexus::Kind::Intent,
-        "vision" => signal_belief_nexus::Kind::Vision,
-        "knowledge" => signal_belief_nexus::Kind::Knowledge,
-        "role" => signal_belief_nexus::Kind::Role,
-        _ => return None,
-    };
-    // kind/subject/version.md: the version is the file's own name, a decimal
-    // integer written as it is read back.
-    let subject = parts.next()?;
-    let version = parts.next()?.strip_suffix(".md")?;
-    if subject.is_empty() || parts.next().is_some() { return None; }
-    let number = version.parse::<i64>().ok().filter(|number| *number >= 0 && number.to_string() == version)?;
-    Some(signal_belief_nexus::ModuleName {
-        kind,
-        subject: signal_belief_nexus::Subject(subject.into()),
-        version: signal_belief_nexus::Version(number),
-    })
+/// Text read as a Git object name.
+trait GitObjectNaming {
+    /// Whether the text is the hex id of a Git object.
+    fn is_git_object_id(&self) -> bool;
 }
 
-fn is_git_object_id(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn safe_relative(value: &str) -> Result<PathBuf, PublicationEvidence> {
-    let path = Path::new(value);
-    if path.as_os_str().is_empty() || path.is_absolute() || path.components().any(|part| !matches!(part, Component::Normal(_))) {
-        return Err(PublicationEvidence::OutsideBoundary(BoundaryEvidence {
-            boundary_root: BoundaryRoot(AbsolutePath(".".into())),
-            boundary_candidate: BoundaryCandidate(AbsolutePath(value.into())),
-        }));
+impl GitObjectNaming for str {
+    fn is_git_object_id(&self) -> bool {
+        matches!(self.len(), 40 | 64) && self.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
-    Ok(path.to_owned())
 }
 
-fn ensure_no_ancestor_symlink(workspace: &Path, target: &Path) -> Result<(), PublicationEvidence> {
-    let relative = target.strip_prefix(workspace).map_err(|_| boundary(workspace, target))?;
-    let mut cursor = workspace.to_owned();
-    for part in relative.components() {
-        cursor.push(part);
-        match fs::symlink_metadata(&cursor) {
-            Ok(metadata) if metadata.file_type().is_symlink() && cursor != target => return Err(boundary(workspace, &cursor)),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(io_evidence(&cursor, error)),
+/// Text read as the path of a module in a repository.
+trait ModulePathReading {
+    /// The module the path names, as kind, subject and version, if it names one.
+    fn module_name_from_path(&self) -> Option<signal_belief_nexus::ModuleName>;
+}
+
+impl ModulePathReading for str {
+    fn module_name_from_path(&self) -> Option<signal_belief_nexus::ModuleName> {
+        let mut parts = self.split('/');
+        let kind = match parts.next()? {
+            "spirit" => signal_belief_nexus::Kind::Spirit,
+            "intent" => signal_belief_nexus::Kind::Intent,
+            "vision" => signal_belief_nexus::Kind::Vision,
+            "knowledge" => signal_belief_nexus::Kind::Knowledge,
+            "role" => signal_belief_nexus::Kind::Role,
+            _ => return None,
+        };
+        // kind/subject/version.md: the version is the file's own name, a decimal
+        // integer written as it is read back.
+        let subject = parts.next()?;
+        let version = parts.next()?.strip_suffix(".md")?;
+        if subject.is_empty() || parts.next().is_some() { return None; }
+        let number = version.parse::<i64>().ok().filter(|number| *number >= 0 && number.to_string() == version)?;
+        Some(signal_belief_nexus::ModuleName {
+            kind,
+            subject: signal_belief_nexus::Subject(subject.into()),
+            version: signal_belief_nexus::Version(number),
+        })
+    }
+}
+
+/// A workspace path whose ancestors are checked for links.
+trait AncestryChecking {
+    /// Checks that no ancestor of the target below this workspace is a symlink.
+    fn ensure_no_ancestor_symlink(&self, target: &Path) -> Result<(), PublicationEvidence>;
+}
+
+impl AncestryChecking for Path {
+    fn ensure_no_ancestor_symlink(&self, target: &Path) -> Result<(), PublicationEvidence> {
+        let relative = target.strip_prefix(self).map_err(|_| PublicationEvidence::boundary(self, target))?;
+        let mut cursor = self.to_owned();
+        for part in relative.components() {
+            cursor.push(part);
+            match fs::symlink_metadata(&cursor) {
+                Ok(metadata) if metadata.file_type().is_symlink() && cursor != target => return Err(PublicationEvidence::boundary(self, &cursor)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(PublicationEvidence::io_evidence(&cursor, error)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Publication evidence made from what was found.
+trait Evidencing: Sized {
+    /// The evidence that a candidate path lies outside a root.
+    fn boundary(root: &Path, candidate: &Path) -> Self;
+
+    /// The evidence an I/O error at a path amounts to.
+    fn io_evidence(path: &Path, error: std::io::Error) -> Self;
+}
+
+impl Evidencing for PublicationEvidence {
+    fn boundary(root: &Path, candidate: &Path) -> Self {
+        PublicationEvidence::OutsideBoundary(BoundaryEvidence {
+            boundary_root: BoundaryRoot(AbsolutePath(root.to_string_lossy().into_owned())),
+            boundary_candidate: BoundaryCandidate(AbsolutePath(candidate.to_string_lossy().into_owned())),
+        })
+    }
+
+    fn io_evidence(path: &Path, error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => PublicationEvidence::PermissionDenied,
+            std::io::ErrorKind::NotFound => PublicationEvidence::DestinationUnavailable(AbsolutePath(path.to_string_lossy().into_owned())),
+            _ => PublicationEvidence::PermissionDenied,
         }
     }
-    Ok(())
 }
 
-fn boundary(root: &Path, candidate: &Path) -> PublicationEvidence {
-    PublicationEvidence::OutsideBoundary(BoundaryEvidence {
-        boundary_root: BoundaryRoot(AbsolutePath(root.to_string_lossy().into_owned())),
-        boundary_candidate: BoundaryCandidate(AbsolutePath(candidate.to_string_lossy().into_owned())),
-    })
+/// Publication evidence reported as the refusal or failure it makes.
+trait Refusing {
+    /// The evidence as the refusal of a publication's operation.
+    fn publication_refusal(self, publication: &Publication, operation: PublicationOperation) -> PublicationRefusal;
+
+    /// The evidence as the refusal of an inspection of a workspace.
+    fn inspection_refusal(self, workspace: &signal_belief_nexus::Workspace, operation: PublicationOperation) -> PublicationRefusal;
+
+    /// The evidence as the failure to clean a workspace.
+    fn cleanup_failure(self, workspace: &signal_belief_nexus::Workspace) -> signal_belief_nexus::FileFailure;
 }
 
-fn io_evidence(path: &Path, error: std::io::Error) -> PublicationEvidence {
-    match error.kind() {
-        std::io::ErrorKind::PermissionDenied => PublicationEvidence::PermissionDenied,
-        std::io::ErrorKind::NotFound => PublicationEvidence::DestinationUnavailable(AbsolutePath(path.to_string_lossy().into_owned())),
-        _ => PublicationEvidence::PermissionDenied,
+impl Refusing for PublicationEvidence {
+    fn publication_refusal(self, publication: &Publication, operation: PublicationOperation) -> PublicationRefusal {
+        PublicationRefusal { workspace: publication.workspace.clone(), publication_operation: operation, publication_evidence: self }
+    }
+
+    fn inspection_refusal(self, workspace: &signal_belief_nexus::Workspace, operation: PublicationOperation) -> PublicationRefusal {
+        PublicationRefusal { workspace: workspace.clone(), publication_operation: operation, publication_evidence: self }
+    }
+
+    fn cleanup_failure(self, workspace: &signal_belief_nexus::Workspace) -> signal_belief_nexus::FileFailure {
+        signal_belief_nexus::FileFailure {
+            workspace: workspace.clone(),
+            file_operation: signal_belief_nexus::FileOperation::Cleaning,
+            file_evidence: self.into(),
+        }
     }
 }
 
-fn publication_refusal(publication: &Publication, operation: PublicationOperation, evidence: PublicationEvidence) -> PublicationRefusal {
-    PublicationRefusal { workspace: publication.workspace.clone(), publication_operation: operation, publication_evidence: evidence }
+/// A path written so that the write survives a crash.
+trait Durable {
+    /// Writes a new file with these bytes and syncs it.
+    fn write_synced(&self, bytes: &[u8]) -> std::io::Result<()>;
+
+    /// Replaces the file with these bytes through a synced temporary file and a rename.
+    fn atomic_file(&self, bytes: &[u8]) -> std::io::Result<()>;
+
+    /// Syncs the directory the path stands in.
+    fn sync_parent(&self) -> std::io::Result<()>;
+
+    /// Syncs the directory at the path.
+    fn sync_directory(&self) -> std::io::Result<()>;
 }
 
-fn inspection_refusal(
-    workspace: &signal_belief_nexus::Workspace,
-    operation: PublicationOperation,
-    evidence: PublicationEvidence,
-) -> PublicationRefusal {
-    PublicationRefusal { workspace: workspace.clone(), publication_operation: operation, publication_evidence: evidence }
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = path.with_extension(format!("belief-{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        file.set_permissions(metadata.permissions())?;
+impl Durable for Path {
+    fn write_synced(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(self)?;
+        file.write_all(bytes)?;
+        file.sync_all()
     }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    sync_parent(path)
+
+    fn atomic_file(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let temporary = self.with_extension(format!("belief-{}.tmp", std::process::id()));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        if let Ok(metadata) = fs::metadata(self) {
+            file.set_permissions(metadata.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, self)?;
+        self.sync_parent()
+    }
+
+    fn sync_parent(&self) -> std::io::Result<()> {
+        self.parent().expect("owned self has parent").sync_directory()
+    }
+
+    fn sync_directory(&self) -> std::io::Result<()> {
+        File::open(self)?.sync_all()
+    }
 }
 
-fn sync_parent(path: &Path) -> std::io::Result<()> {
-    sync_directory(path.parent().expect("owned path has parent"))
+/// A publication manifest read from its file.
+trait ManifestReading: Sized {
+    /// Reads the manifest the file holds.
+    fn read_manifest(path: &Path) -> Result<Self, ()>;
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
+impl ManifestReading for PublicationManifest {
+    fn read_manifest(path: &Path) -> Result<Self, ()> {
+        let bytes = fs::read(path).map_err(|_| ())?;
+        Signal::<PublicationManifest>::from(bytes).restore().map_err(|_| ())
+    }
 }
-
-fn read_manifest(path: &Path) -> Result<PublicationManifest, ()> {
-    let bytes = fs::read(path).map_err(|_| ())?;
-    Signal::<PublicationManifest>::from(bytes).restore().map_err(|_| ())
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -1175,15 +1392,15 @@ mod tests {
     fn frontmatter_placement_is_exact_typed_and_optional() {
         let name = signal_belief_nexus::ModuleName { kind: signal_belief_nexus::Kind::Vision, subject: signal_belief_nexus::Subject("nexus".into()), version: signal_belief_nexus::Version(0) };
         let path = signal_belief_nexus::RelativePath("vision/nexus/0.md".into());
-        assert_eq!(placement_from_frontmatter("body", &name, &path).unwrap(), None);
-        assert_eq!(placement_from_frontmatter("---\nbody\nplacement: on-demand", &name, &path).unwrap(), None);
-        assert_eq!(placement_from_frontmatter("---\nplacement: system\n---\nbody", &name, &path).unwrap(), Some(signal_belief_nexus::Placement::SystemPrompt));
-        assert_eq!(placement_from_frontmatter("---\nplacement: on-demand\n---\nbody", &name, &path).unwrap(), Some(signal_belief_nexus::Placement::Skills));
-        assert!(matches!(placement_from_frontmatter("---\nplacement: system-prompt\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Unknown(_)));
-        assert_eq!(placement_from_frontmatter("---\n---\nplacement: on-demand", &name, &path).unwrap(), None);
-        assert!(matches!(placement_from_frontmatter("---\nplacement: elsewhere\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Unknown(_)));
-        assert!(matches!(placement_from_frontmatter("---\nplacement: [on-demand]\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::NonScalar));
-        assert!(matches!(placement_from_frontmatter("---\nplacement: on-demand\nplacement: system\n---", &name, &path).unwrap_err().invalid_placement, InvalidPlacement::Duplicate));
+        assert_eq!(ModuleText::from("body").placement_from_frontmatter(&name, &path).unwrap(), None);
+        assert_eq!(ModuleText::from("---\nbody\nplacement: on-demand").placement_from_frontmatter(&name, &path).unwrap(), None);
+        assert_eq!(ModuleText::from("---\nplacement: system\n---\nbody").placement_from_frontmatter(&name, &path).unwrap(), Some(signal_belief_nexus::Placement::SystemPrompt));
+        assert_eq!(ModuleText::from("---\nplacement: on-demand\n---\nbody").placement_from_frontmatter(&name, &path).unwrap(), Some(signal_belief_nexus::Placement::Skills));
+        assert!(matches!(ModuleText::from("---\nplacement: system-prompt\n---").placement_from_frontmatter(&name, &path).unwrap_err().invalid_placement, InvalidPlacement::Unknown(_)));
+        assert_eq!(ModuleText::from("---\n---\nplacement: on-demand").placement_from_frontmatter(&name, &path).unwrap(), None);
+        assert!(matches!(ModuleText::from("---\nplacement: elsewhere\n---").placement_from_frontmatter(&name, &path).unwrap_err().invalid_placement, InvalidPlacement::Unknown(_)));
+        assert!(matches!(ModuleText::from("---\nplacement: [on-demand]\n---").placement_from_frontmatter(&name, &path).unwrap_err().invalid_placement, InvalidPlacement::NonScalar));
+        assert!(matches!(ModuleText::from("---\nplacement: on-demand\nplacement: system\n---").placement_from_frontmatter(&name, &path).unwrap_err().invalid_placement, InvalidPlacement::Duplicate));
     }
     use signal::{ByteViewable, Restorable, Signal, Signalizable};
     use signal_belief_nexus::{
@@ -1345,7 +1562,7 @@ mod tests {
             ));
         }
 
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         for publish in [false, true] {
             for pointer in ["file", "escape"] {
                 let workspace = tempfile::tempdir().unwrap();
@@ -1398,7 +1615,7 @@ mod tests {
 
     #[test]
     fn publication_validates_existing_state_before_directory_effects() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
 
         for pointer in ["file", "escape"] {
             let workspace = tempfile::tempdir().unwrap();
@@ -1456,7 +1673,7 @@ mod tests {
 
     #[test]
     fn requested_publication_candidate_failures_keep_the_inspection_stage_without_effects() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
 
         for manifest in ["missing", "corrupt"] {
             let workspace = tempfile::tempdir().unwrap();
@@ -1517,10 +1734,10 @@ mod tests {
         run_git(repository.path(), &["commit", "-m", "fixture"]);
         fs::write(repository.path().join("vision/nexus/0.md"), "working tree\n").unwrap();
 
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let response = emission.execute(Emission::Snapshot(Repository(RepositoryPath(repository.path().to_string_lossy().into_owned()))));
         let Outcome::Snapshotting(Snapshotting::Snapshotted(snapshot)) = response else { panic!("snapshot refused: {response:?}") };
-        assert!(is_git_object_id(&snapshot.source_revision.0));
+        assert!(snapshot.source_revision.0.is_git_object_id());
         assert_eq!(snapshot.module_source_vector.len(), 1);
         assert_eq!(snapshot.module_source_vector[0].content.0, "committed\n");
         assert_eq!(snapshot.module_source_vector[0].relative_path.0, "vision/nexus/0.md");
@@ -1539,7 +1756,7 @@ mod tests {
 
         let unborn = tempfile::tempdir().unwrap();
         run_git(unborn.path(), &["init", "-b", "main"]);
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         for root in [committed.path(), unborn.path()] {
             let repository = Repository(RepositoryPath(root.to_string_lossy().into_owned()));
             assert!(matches!(
@@ -1554,7 +1771,7 @@ mod tests {
 
         let repository = Repository(RepositoryPath(committed.path().to_string_lossy().into_owned()));
         let missing_git = committed.path().join("missing-git-executable");
-        let emission = FileEmission::new(missing_git.clone()).unwrap();
+        let emission = FileEmission::try_from(missing_git.clone()).unwrap();
         assert!(matches!(
             emission.execute(Emission::Snapshot(repository.clone())),
             Outcome::Snapshotting(Snapshotting::Refused(SourceRefusal {
@@ -1575,7 +1792,7 @@ mod tests {
         fs::create_dir(workspace.path().join(".codex")).unwrap();
         fs::write(workspace.path().join(".codex/config.toml"), "model = \"gpt-test\"\n[sandbox]\nmode = \"strict\"\n").unwrap();
         fs::write(workspace.path().join("unrelated.txt"), "keep").unwrap();
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let first = publication(
             workspace.path(),
             "generation-one",
@@ -1626,7 +1843,7 @@ mod tests {
     fn claude_publication_installs_only_owned_capability_links() {
         let workspace = tempfile::tempdir().unwrap();
         fs::write(workspace.path().join("unrelated.txt"), "keep").unwrap();
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let mut first = publication(
             workspace.path(), "claude-one", None, 1, "claude instructions",
             vec![SkillFile { relative_path: RelativePath("witness/SKILL.md".into()), content: Content("claude skill".into()) }],
@@ -1661,7 +1878,7 @@ mod tests {
 
     #[test]
     fn publication_preserves_foreign_current_and_settings_ownership() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
 
         let regular = tempfile::tempdir().unwrap();
         fs::create_dir_all(regular.path().join(".belief")).unwrap();
@@ -1699,7 +1916,7 @@ mod tests {
         fs::create_dir_all(workspace.path().join(".codex")).unwrap();
         let unrelated = "model = \"gpt-test\" # keep comment\n[nested]\narray = [1, 2, 3]\ninline = { answer = 42 }\n";
         fs::write(workspace.path().join(".codex/config.toml"), unrelated).unwrap();
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         assert!(matches!(emission.execute(Emission::Publish(publication(workspace.path(), "one", None, 1, "instructions", vec![]))), Outcome::Publishing(Publishing::Published(_))));
         let rendered = fs::read_to_string(workspace.path().join(".codex/config.toml")).unwrap();
         assert!(rendered.contains("model = \"gpt-test\" # keep comment\n"));
@@ -1712,7 +1929,7 @@ mod tests {
 
     #[test]
     fn publication_refuses_unowned_skill_destination_and_owned_root_symlink() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let occupied = tempfile::tempdir().unwrap();
         fs::create_dir_all(occupied.path().join(".agents/skills")).unwrap();
         fs::write(occupied.path().join(".agents/skills/unrelated"), "keep").unwrap();
@@ -1731,7 +1948,7 @@ mod tests {
 
     #[test]
     fn cleanup_removes_only_the_exact_noncurrent_owned_generation_idempotently() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let first = publication(workspace.path(), "first", None, 1, "first", vec![]);
         assert!(matches!(emission.execute(Emission::Publish(first)), Outcome::Publishing(Publishing::Published(_))));
@@ -1760,7 +1977,7 @@ mod tests {
 
     #[test]
     fn same_generation_publications_coexist_and_cleanup_targets_the_exact_pair() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let first = publication(workspace.path(), "g", None, 1, "same", vec![]);
         let legacy = install_legacy(&first, true);
@@ -1785,7 +2002,7 @@ mod tests {
 
     #[test]
     fn exact_legacy_pending_publication_is_reused_without_rewrite() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let first = publication(workspace.path(), "old", None, 1, "old", vec![]);
         install_legacy(&first, true);
@@ -1800,7 +2017,7 @@ mod tests {
 
     #[test]
     fn matching_legacy_and_publication_addresses_refuse_without_changing_current() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let prior = publication(workspace.path(), "old", None, 1, "old", vec![]);
         install_legacy(&prior, true);
@@ -1815,7 +2032,7 @@ mod tests {
 
     #[test]
     fn canonical_path_owned_by_another_legacy_identity_refuses_without_effect() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let prior = publication(workspace.path(), "old", None, 1, "old", vec![]);
         install_legacy(&prior, true);
@@ -1830,7 +2047,7 @@ mod tests {
 
     #[test]
     fn invalid_requested_canonical_manifest_refuses_before_capability_effects() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let requested = publication(workspace.path(), "g", None, 1, "same", vec![]);
         let canonical = workspace.path().join(".belief/generations").join(publication_component_for("g", 1));
@@ -1844,7 +2061,7 @@ mod tests {
 
     #[test]
     fn duplicate_skill_destination_refuses_before_capability_effects() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let duplicate_skills = vec![
             SkillFile { relative_path: RelativePath("witness/SKILL.md".into()), content: Content("first".into()) },
             SkillFile { relative_path: RelativePath("witness/SKILL.md".into()), content: Content("second".into()) },
@@ -1883,7 +2100,7 @@ mod tests {
 
     #[test]
     fn ancestor_skill_destinations_refuse_before_capability_effects_in_either_order() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         for (generation, paths) in [
             ("file-first", ["witness", "witness/SKILL.md"]),
             ("directory-first", ["witness/SKILL.md", "witness"]),
@@ -1938,7 +2155,7 @@ mod tests {
 
     #[test]
     fn canonical_looking_legacy_name_remains_legacy() {
-        let emission = FileEmission::new(PathBuf::from("git")).unwrap();
+        let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let publication = publication(workspace.path(), "publication-2-67", None, 1, "legacy", vec![]);
         let legacy = install_legacy(&publication, false);

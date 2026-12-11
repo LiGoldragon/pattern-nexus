@@ -6,6 +6,7 @@
 
 use emission_belief_nexus as emission;
 use emission_belief_nexus::module_text::{ModuleText, Placed};
+use emission_belief_nexus::Manifesting;
 use meta_signal_belief_nexus as meta;
 use sha2::{Digest, Sha256};
 use signal_belief_nexus as wire;
@@ -163,17 +164,21 @@ pub struct BeliefCore {
     workspaces: HashMap<wire::Workspace, WorkspaceRecord>,
 }
 
-impl BeliefCore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+/// A core that takes in what its repositories hold.
+pub trait SourceObserving {
     /// Atomically replaces one repository's observed index after validating the
     /// entire snapshot.  An invalid snapshot leaves the prior observation intact.
-    pub fn observe(&mut self, snapshot: SourceSnapshot) -> Result<SnapshotChange, SnapshotError> {
-        let replacement = validate_snapshot(&snapshot)?;
+    fn observe(&mut self, snapshot: SourceSnapshot) -> Result<SnapshotChange, SnapshotError>;
+
+    /// The observed revision of every repository, in repository order.
+    fn repository_states(&self) -> Vec<wire::RepositoryState>;
+}
+
+impl SourceObserving for BeliefCore {
+    fn observe(&mut self, snapshot: SourceSnapshot) -> Result<SnapshotChange, SnapshotError> {
+        let replacement = RepositoryIndex::try_from(&snapshot)?;
         let previous = self.repositories.get(&snapshot.repository);
-        let changed = changed_names(previous, &replacement);
+        let changed = replacement.changed_names(previous);
         let affected: HashSet<_> = changed.iter().cloned().collect();
 
         self.repositories
@@ -195,7 +200,7 @@ impl BeliefCore {
             })
             .map(|(workspace, _)| workspace.clone())
             .collect();
-        retry_workspaces.sort_by_key(workspace_key);
+        retry_workspaces.sort_by_key(|workspace| workspace.sort_key());
 
         Ok(SnapshotChange {
             repository: snapshot.repository,
@@ -205,7 +210,7 @@ impl BeliefCore {
         })
     }
 
-    pub fn repository_states(&self) -> Vec<wire::RepositoryState> {
+    fn repository_states(&self) -> Vec<wire::RepositoryState> {
         let mut states: Vec<_> = self
             .repositories
             .iter()
@@ -214,11 +219,19 @@ impl BeliefCore {
                 source_revision: index.revision.clone(),
             })
             .collect();
-        states.sort_by_key(|state| repository_key(&state.repository));
+        states.sort_by_key(|state| state.repository.sort_key());
         states
     }
+}
 
-    pub fn resolve(
+/// A core that names the modules its repositories hold.
+pub trait ModuleResolving {
+    /// Which of the requested modules are found and which are missing.
+    fn resolve(&self, requested: &[wire::ModuleName]) -> Result<wire::Resolution, ResolveError>;
+}
+
+impl ModuleResolving for BeliefCore {
+    fn resolve(
         &self,
         requested: &[wire::ModuleName],
     ) -> Result<wire::Resolution, ResolveError> {
@@ -239,17 +252,106 @@ impl BeliefCore {
             ),
         })
     }
+}
 
+/// A core that finds each requested module in the repository that holds it.
+trait SourceResolving {
+    /// The repository and module for each requested name, none where it is absent.
+    fn resolve_sources<'a>(
+        &'a self,
+        requested: &[wire::ModuleName],
+    ) -> Result<Vec<Option<(&'a wire::Repository, &'a IndexedModule)>>, ResolveError>;
+}
+
+impl SourceResolving for BeliefCore {
+    fn resolve_sources<'a>(
+        &'a self,
+        requested: &[wire::ModuleName],
+    ) -> Result<Vec<Option<(&'a wire::Repository, &'a IndexedModule)>>, ResolveError> {
+        requested
+            .iter()
+            .map(|name| {
+                let mut matches: Vec<_> = self
+                    .repositories
+                    .iter()
+                    .filter_map(|(repository, index)| {
+                        index.modules.get(name).map(|module| (repository, module))
+                    })
+                    .collect();
+                matches.sort_by_key(|(repository, _)| repository.sort_key());
+                match matches.len() {
+                    0 => Ok(None),
+                    1 => Ok(matches.pop()),
+                    _ => Err(ResolveError::Ambiguous {
+                        name: name.clone(),
+                        repositories: matches
+                            .into_iter()
+                            .map(|(repository, _)| repository.clone())
+                            .collect(),
+                    }),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A core that furnishes workspaces: plans, publishes and recovers them.
+pub trait WorkspaceFurnishing {
     /// Records the desired workspace request and returns a complete candidate.
     /// If resolution or later publication fails, the previous successful state is
     /// untouched and this request remains eligible for retry.
-    pub fn prepare_furnish_with_defaults(
+    fn prepare_furnish_with_defaults(
+        &mut self,
+        request: wire::FurnishRequest,
+        defaults: &HashMap<wire::Kind, wire::Placement>,
+    ) -> Result<FurnishPlan, ResolveError>;
+
+    /// Persists the exact publication intent in domain state before returning the
+    /// effect.  The caller must durably record this state before it emits Publish.
+    fn begin_publication(
+        &mut self,
+        plan: &FurnishPlan,
+        context: PublicationContext,
+    ) -> Result<emission::Publication, PublicationPlanError>;
+
+    /// The publication intent a workspace has pending, if any.
+    fn pending_intent(&self, workspace: &wire::Workspace) -> Option<&PendingIntent>;
+
+    /// Accepts an effect result only when it names the exact pending publication.
+    fn complete_publication(
+        &mut self,
+        state: &emission::PublicationState,
+    ) -> Result<wire::FurnishedWorkspace, CompletionError>;
+
+    /// Recovers a publication whose pointer was replaced before Memory recorded
+    /// success.  Pointer and manifest are independent evidence and both must match
+    /// every identity-bearing field of the pending intent.
+    fn recover_publication(
+        &mut self,
+        inspection: &emission::PublicationInspection,
+    ) -> Result<RecoveryOutcome, CompletionError>;
+
+    /// The last publication a workspace is known to have completed, if any.
+    fn successful_publication(&self, workspace: &wire::Workspace) -> Option<&SuccessfulPublication>;
+
+    /// Restores a Memory-confirmed publication without rebuilding its old image
+    /// from today's repository snapshots.
+    fn restore_furnished(
+        &mut self,
+        request: wire::FurnishRequest,
+        furnished: wire::FurnishedWorkspace,
+        source_revisions: Vec<(wire::Repository, wire::SourceRevision)>,
+    ) -> bool;
+}
+
+impl WorkspaceFurnishing for BeliefCore {
+    fn prepare_furnish_with_defaults(
         &mut self,
         request: wire::FurnishRequest,
         defaults: &HashMap<wire::Kind, wire::Placement>,
     ) -> Result<FurnishPlan, ResolveError> {
         let workspace = request.workspace.clone();
-        let requested = deduplicate_preserving_order(request.module_name_vector);
+        let requested = request.module_name_vector.deduplicated();
         let record = self
             .workspaces
             .entry(workspace.clone())
@@ -277,9 +379,9 @@ impl BeliefCore {
             .zip(&resolved)
             .filter_map(|(name, item)| item.is_none().then_some(name.clone()))
             .collect();
-        let image = build_image(&resolved, defaults)?;
-        let source_revisions = all_revisions(&self.repositories);
-        let generation_id = generation_id(&workspace, &image);
+        let image = WorkspaceImage::build(&resolved, defaults)?;
+        let source_revisions = self.repositories.all_revisions();
+        let generation_id = image.generation_id(&workspace);
 
         Ok(FurnishPlan {
             workspace,
@@ -294,14 +396,12 @@ impl BeliefCore {
         })
     }
 
-    /// Persists the exact publication intent in domain state before returning the
-    /// effect.  The caller must durably record this state before it emits Publish.
-    pub fn begin_publication(
+    fn begin_publication(
         &mut self,
         plan: &FurnishPlan,
         context: PublicationContext,
     ) -> Result<emission::Publication, PublicationPlanError> {
-        validate_layout(&context.layout)?;
+        context.layout.validate_layout()?;
         if !self.plan_is_current(plan) {
             return Err(PublicationPlanError::StalePlan);
         }
@@ -322,7 +422,7 @@ impl BeliefCore {
             generation_id: plan.generation_id.clone(),
             prior_publication: emission::PriorPublication(prior),
             intended_publication: emission::IntendedPublication(intended),
-            workspace_image: emission_image(&plan.image, plan.harness.clone(), context.layout.clone())?,
+            workspace_image: plan.image.emission_image(plan.harness.clone(), context.layout.clone())?,
             repository_states: emission::RepositoryStates(
                 plan.source_revisions
                     .iter()
@@ -351,12 +451,11 @@ impl BeliefCore {
         Ok(publication)
     }
 
-    pub fn pending_intent(&self, workspace: &wire::Workspace) -> Option<&PendingIntent> {
+    fn pending_intent(&self, workspace: &wire::Workspace) -> Option<&PendingIntent> {
         Some(&self.workspaces.get(workspace)?.pending.as_ref()?.intent)
     }
 
-    /// Accepts an effect result only when it names the exact pending publication.
-    pub fn complete_publication(
+    fn complete_publication(
         &mut self,
         state: &emission::PublicationState,
     ) -> Result<wire::FurnishedWorkspace, CompletionError> {
@@ -375,10 +474,7 @@ impl BeliefCore {
         self.commit_pending(&state.workspace)
     }
 
-    /// Recovers a publication whose pointer was replaced before Memory recorded
-    /// success.  Pointer and manifest are independent evidence and both must match
-    /// every identity-bearing field of the pending intent.
-    pub fn recover_publication(
+    fn recover_publication(
         &mut self,
         inspection: &emission::PublicationInspection,
     ) -> Result<RecoveryOutcome, CompletionError> {
@@ -391,7 +487,7 @@ impl BeliefCore {
             generation_id: pending.intent.publication.generation_id.clone(),
             publication_revision: pending.intent.publication.intended_publication.0,
         };
-        let expected_manifest = manifest_of(&pending.intent.publication);
+        let expected_manifest = pending.intent.publication.manifest();
         if inspection.publication_identity_option.as_ref() == Some(&expected_pointer) {
             if inspection.publication_manifest_option.as_ref() != Some(&expected_manifest) {
                 return Err(CompletionError::RecoveryEvidenceMismatch);
@@ -415,16 +511,14 @@ impl BeliefCore {
         }
     }
 
-    pub fn successful_publication(
+    fn successful_publication(
         &self,
         workspace: &wire::Workspace,
     ) -> Option<&SuccessfulPublication> {
         self.workspaces.get(workspace)?.successful.as_ref()
     }
 
-    /// Restores a Memory-confirmed publication without rebuilding its old image
-    /// from today's repository snapshots.
-    pub fn restore_furnished(
+    fn restore_furnished(
         &mut self,
         request: wire::FurnishRequest,
         furnished: wire::FurnishedWorkspace,
@@ -433,7 +527,7 @@ impl BeliefCore {
         if request.workspace != furnished.workspace {
             return false;
         }
-        let requested = deduplicate_preserving_order(request.module_name_vector);
+        let requested = request.module_name_vector.deduplicated();
         self.workspaces.insert(
             request.workspace,
             WorkspaceRecord {
@@ -452,38 +546,21 @@ impl BeliefCore {
         );
         true
     }
+}
 
-    pub fn requested(&self, workspace: &wire::Workspace) -> Option<&[wire::ModuleName]> {
-        Some(&self.workspaces.get(workspace)?.requested)
-    }
+/// A core that commits a pending publication and judges a furnish plan against it.
+trait PublicationCommitting {
+    /// Whether the plan still describes exactly what the core would build now.
+    fn plan_is_current(&self, plan: &FurnishPlan) -> bool;
 
-    pub fn retry_workspaces(&self) -> Vec<wire::Workspace> {
-        let mut workspaces: Vec<_> = self
-            .workspaces
-            .iter()
-            .filter(|(_, record)| self.needs_retry(record))
-            .map(|(workspace, _)| workspace.clone())
-            .collect();
-        workspaces.sort_by_key(workspace_key);
-        workspaces
-    }
+    /// Turns a workspace's pending publication into its successful one.
+    fn commit_pending(
+        &mut self,
+        workspace: &wire::Workspace,
+    ) -> Result<wire::FurnishedWorkspace, CompletionError>;
+}
 
-    fn needs_retry(&self, record: &WorkspaceRecord) -> bool {
-        let Some(successful) = &record.successful else {
-            return true;
-        };
-        if self.resolve_sources(&record.requested).is_err() {
-            return true;
-        }
-        let current = all_revisions(&self.repositories);
-        successful.source_revisions != current
-            || record.last_found.len() + record.last_missing.len() != record.requested.len()
-            || self.resolve(&record.requested).is_ok_and(|resolution| {
-                resolution.found.0 != record.last_found
-                    || resolution.missing.0 != record.last_missing
-            })
-    }
-
+impl PublicationCommitting for BeliefCore {
     fn plan_is_current(&self, plan: &FurnishPlan) -> bool {
         let Some(record) = self.workspaces.get(&plan.workspace) else {
             return false;
@@ -494,10 +571,10 @@ impl BeliefCore {
         let Ok(resolved) = self.resolve_sources(&plan.requested) else {
             return false;
         };
-        let Ok(image) = build_image(&resolved, &plan.placement_defaults) else { return false };
+        let Ok(image) = WorkspaceImage::build(&resolved, &plan.placement_defaults) else { return false };
         plan.image == image
-            && plan.generation_id == generation_id(&plan.workspace, &image)
-            && plan.source_revisions == all_revisions(&self.repositories)
+            && plan.generation_id == image.generation_id(&plan.workspace)
+            && plan.source_revisions == self.repositories.all_revisions()
     }
 
     fn commit_pending(
@@ -529,7 +606,7 @@ impl BeliefCore {
                 .iter()
                 .map(|state| (state.repository.clone(), state.source_revision.clone()))
                 .collect(),
-            furnished_paths: furnished_paths(&publication.workspace, &publication.workspace_image.layout),
+            furnished_paths: publication.workspace.furnished_paths(&publication.workspace_image.layout),
         });
         record.last_found = found.clone();
         record.last_missing = missing.clone();
@@ -537,52 +614,80 @@ impl BeliefCore {
             workspace: workspace.clone(),
             generation_id: publication.generation_id,
             publication_revision: publication.intended_publication.0,
-            furnished_paths: furnished_paths(&publication.workspace, &publication.workspace_image.layout),
+            furnished_paths: publication.workspace.furnished_paths(&publication.workspace_image.layout),
             found: wire::Found(found),
             missing: wire::Missing(missing),
         })
     }
+}
 
-    fn resolve_sources<'a>(
-        &'a self,
-        requested: &[wire::ModuleName],
-    ) -> Result<Vec<Option<(&'a wire::Repository, &'a IndexedModule)>>, ResolveError> {
-        requested
+/// A core that knows which workspaces are asking again.
+pub trait WorkspaceRetrying {
+    /// The modules a workspace last asked for, if it has asked.
+    fn requested(&self, workspace: &wire::Workspace) -> Option<&[wire::ModuleName]>;
+
+    /// The workspaces whose furnishing is to be tried again, in workspace order.
+    fn retry_workspaces(&self) -> Vec<wire::Workspace>;
+}
+
+impl WorkspaceRetrying for BeliefCore {
+    fn requested(&self, workspace: &wire::Workspace) -> Option<&[wire::ModuleName]> {
+        Some(&self.workspaces.get(workspace)?.requested)
+    }
+
+    fn retry_workspaces(&self) -> Vec<wire::Workspace> {
+        let mut workspaces: Vec<_> = self
+            .workspaces
             .iter()
-            .map(|name| {
-                let mut matches: Vec<_> = self
-                    .repositories
-                    .iter()
-                    .filter_map(|(repository, index)| {
-                        index.modules.get(name).map(|module| (repository, module))
-                    })
-                    .collect();
-                matches.sort_by_key(|(repository, _)| repository_key(repository));
-                match matches.len() {
-                    0 => Ok(None),
-                    1 => Ok(matches.pop()),
-                    _ => Err(ResolveError::Ambiguous {
-                        name: name.clone(),
-                        repositories: matches
-                            .into_iter()
-                            .map(|(repository, _)| repository.clone())
-                            .collect(),
-                    }),
-                }
-            })
-            .collect()
+            .filter(|(_, record)| self.needs_retry(record))
+            .map(|(workspace, _)| workspace.clone())
+            .collect();
+        workspaces.sort_by_key(|workspace| workspace.sort_key());
+        workspaces
     }
 }
 
-fn furnished_paths(workspace: &wire::Workspace, layout: &meta::Layout) -> wire::FurnishedPaths {
-    let root = workspace.0 .0.trim_end_matches('/');
-    let owned = layout.owned_root.0 .0.trim_matches('/');
-    let current = layout.current_link.0 .0.trim_matches('/');
-    let instructions = layout.instructions_file.0 .0.trim_matches('/');
-    let skills = layout.skills_directory.0 .0.trim_matches('/');
-    wire::FurnishedPaths {
-        system_prompt_path: wire::SystemPromptPath(format!("{root}/{owned}/{current}/{instructions}")),
-        skills_path: wire::SkillsPath(format!("{root}/{skills}")),
+/// A core that judges whether one workspace's record is out of date.
+trait RetryJudging {
+    /// Whether the record has no success, or the sources or the modules found have moved.
+    fn needs_retry(&self, record: &WorkspaceRecord) -> bool;
+}
+
+impl RetryJudging for BeliefCore {
+    fn needs_retry(&self, record: &WorkspaceRecord) -> bool {
+        let Some(successful) = &record.successful else {
+            return true;
+        };
+        if self.resolve_sources(&record.requested).is_err() {
+            return true;
+        }
+        let current = self.repositories.all_revisions();
+        successful.source_revisions != current
+            || record.last_found.len() + record.last_missing.len() != record.requested.len()
+            || self.resolve(&record.requested).is_ok_and(|resolution| {
+                resolution.found.0 != record.last_found
+                    || resolution.missing.0 != record.last_missing
+            })
+    }
+}
+
+/// A workspace's place on disk, from the layout it is furnished under.
+trait PathFurnishing {
+    /// The system prompt and skills paths of this workspace under the layout.
+    fn furnished_paths(&self, layout: &meta::Layout) -> wire::FurnishedPaths;
+}
+
+impl PathFurnishing for wire::Workspace {
+    fn furnished_paths(&self, layout: &meta::Layout) -> wire::FurnishedPaths {
+        let root = self.0 .0.trim_end_matches('/');
+        let owned = layout.owned_root.0 .0.trim_matches('/');
+        let current = layout.current_link.0 .0.trim_matches('/');
+        let instructions = layout.instructions_file.0 .0.trim_matches('/');
+        let skills = layout.skills_directory.0 .0.trim_matches('/');
+        wire::FurnishedPaths {
+            system_prompt_path: wire::SystemPromptPath(format!("{root}/{owned}/{current}/{instructions}")),
+            skills_path: wire::SkillsPath(format!("{root}/{skills}")),
+        }
     }
 }
 
@@ -605,277 +710,388 @@ impl From<emission::SourceSnapshot> for SourceSnapshot {
     }
 }
 
-fn emission_image(
-    image: &WorkspaceImage,
-    harness: wire::Harness,
-    layout: meta::Layout,
-) -> Result<emission::WorkspaceImage, PublicationPlanError> {
-    let content = String::from_utf8(image.model_instructions.clone()).map_err(|_| {
-        PublicationPlanError::NonTextModule(wire::ModuleName {
-            kind: wire::Kind::Spirit,
-            subject: wire::Subject("bundle".into()),
-            version: wire::Version(0),
-        })
-    })?;
-    let mut skill_file_vector = Vec::with_capacity(image.skills.len());
-    for skill in &image.skills {
-        let content = String::from_utf8(skill.bytes.clone())
-            .map_err(|_| PublicationPlanError::NonTextModule(skill.name.clone()))?;
-        skill_file_vector.push(emission::SkillFile {
-            relative_path: wire::RelativePath(format!(
-                "{}-{}-{}/SKILL.md",
-                kind_name(&skill.name.kind),
-                skill.name.subject.0,
-                skill.name.version.0
-            )),
-            content: emission::Content(content),
-        });
-    }
-    Ok(emission::WorkspaceImage {
-        harness,
-        layout,
-        content: emission::Content(content),
-        skill_file_vector,
-    })
+/// A workspace image as the effect crate publishes it.
+trait ImageEmitting {
+    /// The image for the harness, laid out as the layout says, or the module that is not text.
+    fn emission_image(
+        &self,
+        harness: wire::Harness,
+        layout: meta::Layout,
+    ) -> Result<emission::WorkspaceImage, PublicationPlanError>;
 }
 
-fn manifest_of(publication: &emission::Publication) -> emission::PublicationManifest {
-    emission::PublicationManifest {
-        generation_id: publication.generation_id.clone(),
-        intended_publication: publication.intended_publication.clone(),
-        repository_states: publication.repository_states.clone(),
-        found_modules: publication.found_modules.clone(),
-        missing_modules: publication.missing_modules.clone(),
-    }
-}
-
-fn validate_layout(layout: &meta::Layout) -> Result<(), PublicationPlanError> {
-    let paths = [
-        &layout.owned_root.0,
-        &layout.generations_directory.0,
-        &layout.current_link.0,
-        &layout.settings_file.0,
-        &layout.instructions_file.0,
-        &layout.skills_directory.0,
-    ];
-    for path in paths {
-        if !safe_relative_path(&path.0) {
-            return Err(PublicationPlanError::InvalidLayout(path.clone()));
+impl ImageEmitting for WorkspaceImage {
+    fn emission_image(
+        &self,
+        harness: wire::Harness,
+        layout: meta::Layout,
+    ) -> Result<emission::WorkspaceImage, PublicationPlanError> {
+        let content = String::from_utf8(self.model_instructions.clone()).map_err(|_| {
+            PublicationPlanError::NonTextModule(wire::ModuleName {
+                kind: wire::Kind::Spirit,
+                subject: wire::Subject("bundle".into()),
+                version: wire::Version(0),
+            })
+        })?;
+        let mut skill_file_vector = Vec::with_capacity(self.skills.len());
+        for skill in &self.skills {
+            let content = String::from_utf8(skill.bytes.clone())
+                .map_err(|_| PublicationPlanError::NonTextModule(skill.name.clone()))?;
+            skill_file_vector.push(emission::SkillFile {
+                relative_path: wire::RelativePath(format!(
+                    "{}-{}-{}/SKILL.md",
+                    skill.name.kind.directory_name(),
+                    skill.name.subject.0,
+                    skill.name.version.0
+                )),
+                content: emission::Content(content),
+            });
         }
+        Ok(emission::WorkspaceImage {
+            harness,
+            layout,
+            content: emission::Content(content),
+            skill_file_vector,
+        })
     }
-    // These are the three independently owned workspace destinations.  Internal
-    // generation/current/instruction names are relative to owned_root.
-    let owned = &layout.owned_root.0 .0;
-    let settings = &layout.settings_file.0 .0;
-    let skills = &layout.skills_directory.0 .0;
-    for (first, second) in [(owned, settings), (owned, skills), (settings, skills)] {
-        if path_overlaps(first, second) {
+}
+
+/// A layout whose destinations are checked before anything is published under it.
+trait LayoutValidating {
+    /// Refuses a layout with an unsafe path or destinations that overlap.
+    fn validate_layout(&self) -> Result<(), PublicationPlanError>;
+}
+
+impl LayoutValidating for meta::Layout {
+    fn validate_layout(&self) -> Result<(), PublicationPlanError> {
+        let paths = [
+            &self.owned_root.0,
+            &self.generations_directory.0,
+            &self.current_link.0,
+            &self.settings_file.0,
+            &self.instructions_file.0,
+            &self.skills_directory.0,
+        ];
+        for path in paths {
+            if !path.0.is_safe_relative() {
+                return Err(PublicationPlanError::InvalidLayout(path.clone()));
+            }
+        }
+        // These are the three independently owned workspace destinations.  Internal
+        // generation/current/instruction names are relative to owned_root.
+        let owned = &self.owned_root.0 .0;
+        let settings = &self.settings_file.0 .0;
+        let skills = &self.skills_directory.0 .0;
+        for (first, second) in [(owned, settings), (owned, skills), (settings, skills)] {
+            if first.overlaps(second) {
+                return Err(PublicationPlanError::ConflictingDestinations(
+                    wire::RelativePath(first.clone()),
+                    wire::RelativePath(second.clone()),
+                ));
+            }
+        }
+        let generations = &self.generations_directory.0 .0;
+        let current = &self.current_link.0 .0;
+        if generations.overlaps(current) {
             return Err(PublicationPlanError::ConflictingDestinations(
-                wire::RelativePath(first.clone()),
-                wire::RelativePath(second.clone()),
+                wire::RelativePath(generations.clone()),
+                wire::RelativePath(current.clone()),
             ));
         }
+        Ok(())
     }
-    let generations = &layout.generations_directory.0 .0;
-    let current = &layout.current_link.0 .0;
-    if path_overlaps(generations, current) {
-        return Err(PublicationPlanError::ConflictingDestinations(
-            wire::RelativePath(generations.clone()),
-            wire::RelativePath(current.clone()),
-        ));
+}
+
+/// Text read as a path inside a workspace.
+trait PathChecking {
+    /// Whether the text is a relative path of plain components.
+    fn is_safe_relative(&self) -> bool;
+
+    /// Whether the two paths are the same, or one lies inside the other.
+    fn overlaps(&self, other: &str) -> bool;
+}
+
+impl PathChecking for str {
+    fn is_safe_relative(&self) -> bool {
+        !self.is_empty()
+            && !self.starts_with('/')
+            && !self.contains('\0')
+            && self
+                .split('/')
+                .all(|component| !component.is_empty() && component != "." && component != "..")
     }
-    Ok(())
+
+    fn overlaps(&self, other: &str) -> bool {
+        self == other
+            || other
+                .strip_prefix(self)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || self
+                .strip_prefix(other)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
-fn safe_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
-}
+impl TryFrom<&SourceSnapshot> for RepositoryIndex {
+    type Error = SnapshotError;
 
-fn path_overlaps(first: &str, second: &str) -> bool {
-    first == second
-        || second
-            .strip_prefix(first)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || first
-            .strip_prefix(second)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn validate_snapshot(snapshot: &SourceSnapshot) -> Result<RepositoryIndex, SnapshotError> {
-    let mut modules = HashMap::new();
-    for source in &snapshot.modules {
-        if !valid_subject(&source.name.subject.0)
-            || source.relative_path.0 != expected_module_path(&source.name)
-        {
-            return Err(SnapshotError::InvalidModulePath {
-                name: source.name.clone(),
-                path: source.relative_path.clone(),
-            });
+    fn try_from(snapshot: &SourceSnapshot) -> Result<Self, SnapshotError> {
+        let mut modules = HashMap::new();
+        for source in &snapshot.modules {
+            if !source.name.subject.0.is_valid_subject()
+                || source.relative_path.0 != source.name.expected_path()
+            {
+                return Err(SnapshotError::InvalidModulePath {
+                    name: source.name.clone(),
+                    path: source.relative_path.clone(),
+                });
+            }
+            if modules
+                .insert(
+                    source.name.clone(),
+                    IndexedModule {
+                        source: source.clone(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(SnapshotError::DuplicateModule {
+                    repository: snapshot.repository.clone(),
+                    name: source.name.clone(),
+                });
+            }
         }
-        if modules
-            .insert(
-                source.name.clone(),
-                IndexedModule {
-                    source: source.clone(),
+        Ok(RepositoryIndex {
+            revision: snapshot.revision.clone(),
+            modules,
+        })
+    }
+}
+
+/// Text read as the subject of a module.
+trait SubjectChecking {
+    /// Whether the text can stand as a single path component naming a subject.
+    fn is_valid_subject(&self) -> bool;
+}
+
+impl SubjectChecking for str {
+    fn is_valid_subject(&self) -> bool {
+        !self.is_empty() && self != "." && self != ".." && !self.contains(['/', '\\', '\0'])
+    }
+}
+
+/// A module name as the repository lays it out.
+trait ModulePathing {
+    /// The path of the module's file: kind, subject and version.
+    fn expected_path(&self) -> String;
+}
+
+impl ModulePathing for wire::ModuleName {
+    fn expected_path(&self) -> String {
+        format!("{}/{}/{}.md", self.kind.directory_name(), self.subject.0, self.version.0)
+    }
+}
+
+/// A kind of module as its directory is named.
+trait KindNaming {
+    /// The lower-case name of the kind's directory.
+    fn directory_name(&self) -> &'static str;
+}
+
+impl KindNaming for wire::Kind {
+    fn directory_name(&self) -> &'static str {
+        match self {
+            wire::Kind::Spirit => "spirit",
+            wire::Kind::Intent => "intent",
+            wire::Kind::Vision => "vision",
+            wire::Kind::Knowledge => "knowledge",
+            wire::Kind::Role => "role",
+        }
+    }
+}
+
+/// An observed repository compared with the one it replaces.
+trait IndexComparing {
+    /// The names of the modules added, removed or changed since the previous index, in module order.
+    fn changed_names(&self, previous: Option<&RepositoryIndex>) -> Vec<wire::ModuleName>;
+}
+
+impl IndexComparing for RepositoryIndex {
+    fn changed_names(&self, previous: Option<&RepositoryIndex>) -> Vec<wire::ModuleName> {
+        let mut names: HashSet<_> = self.modules.keys().cloned().collect();
+        if let Some(previous) = previous {
+            names.extend(previous.modules.keys().cloned());
+            names.retain(
+                |name| match (previous.modules.get(name), self.modules.get(name)) {
+                    (Some(old), Some(new)) => {
+                        old.source.bytes != new.source.bytes
+                            || old.source.relative_path != new.source.relative_path
+                            || old.source.placement != new.source.placement
+                    }
+                    _ => true,
                 },
-            )
-            .is_some()
-        {
-            return Err(SnapshotError::DuplicateModule {
-                repository: snapshot.repository.clone(),
-                name: source.name.clone(),
-            });
+            );
         }
-    }
-    Ok(RepositoryIndex {
-        revision: snapshot.revision.clone(),
-        modules,
-    })
-}
-
-fn valid_subject(subject: &str) -> bool {
-    !subject.is_empty() && subject != "." && subject != ".." && !subject.contains(['/', '\\', '\0'])
-}
-
-fn expected_module_path(name: &wire::ModuleName) -> String {
-    format!("{}/{}/{}.md", kind_name(&name.kind), name.subject.0, name.version.0)
-}
-
-fn kind_name(kind: &wire::Kind) -> &'static str {
-    match kind {
-        wire::Kind::Spirit => "spirit",
-        wire::Kind::Intent => "intent",
-        wire::Kind::Vision => "vision",
-        wire::Kind::Knowledge => "knowledge",
-        wire::Kind::Role => "role",
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_by_key(|name| name.sort_key());
+        names
     }
 }
 
-fn changed_names(
-    previous: Option<&RepositoryIndex>,
-    next: &RepositoryIndex,
-) -> Vec<wire::ModuleName> {
-    let mut names: HashSet<_> = next.modules.keys().cloned().collect();
-    if let Some(previous) = previous {
-        names.extend(previous.modules.keys().cloned());
-        names.retain(
-            |name| match (previous.modules.get(name), next.modules.get(name)) {
-                (Some(old), Some(new)) => {
-                    old.source.bytes != new.source.bytes
-                        || old.source.relative_path != new.source.relative_path
-                        || old.source.placement != new.source.placement
+/// A workspace image built from the modules found.
+trait ImageBuilding: Sized {
+    /// The image of the resolved modules: system prompt modules joined, skills kept apart,
+    /// each placed as its own placement or its kind's default says.
+    fn build(
+        resolved: &[Option<(&wire::Repository, &IndexedModule)>],
+        defaults: &HashMap<wire::Kind, wire::Placement>,
+    ) -> Result<Self, ResolveError>;
+}
+
+impl ImageBuilding for WorkspaceImage {
+    fn build(
+        resolved: &[Option<(&wire::Repository, &IndexedModule)>],
+        defaults: &HashMap<wire::Kind, wire::Placement>,
+    ) -> Result<Self, ResolveError> {
+        let mut prompt_modules = Vec::new();
+        let mut skills = Vec::new();
+        for (_, module) in resolved.iter().flatten() {
+            let placement = module.source.placement.clone().or_else(|| defaults.get(&module.source.name.kind).cloned()).ok_or_else(|| ResolveError::MissingPlacement(module.source.name.kind.clone()))?;
+            match placement {
+                wire::Placement::SystemPrompt => prompt_modules.push(&module.source),
+                wire::Placement::Skills => skills.push(SkillAsset {
+                    name: module.source.name.clone(),
+                    bytes: module.source.bytes.clone(),
+                }),
+            }
+        }
+        prompt_modules.sort_by_key(|module| module.name.sort_key());
+        skills.sort_by_key(|skill| skill.name.sort_key());
+
+        // Each module stands under its name and its description, its front
+        // matter left out, a blank line between one module and the next.
+        let mut model_instructions = Vec::new();
+        for module in prompt_modules {
+            if !model_instructions.is_empty() {
+                if !model_instructions.ends_with(b"\n") {
+                    model_instructions.push(b'\n');
                 }
-                _ => true,
-            },
-        );
-    }
-    let mut names: Vec<_> = names.into_iter().collect();
-    names.sort_by_key(module_key);
-    names
-}
-
-fn build_image(resolved: &[Option<(&wire::Repository, &IndexedModule)>], defaults: &HashMap<wire::Kind, wire::Placement>) -> Result<WorkspaceImage, ResolveError> {
-    let mut prompt_modules = Vec::new();
-    let mut skills = Vec::new();
-    for (_, module) in resolved.iter().flatten() {
-        let placement = module.source.placement.clone().or_else(|| defaults.get(&module.source.name.kind).cloned()).ok_or_else(|| ResolveError::MissingPlacement(module.source.name.kind.clone()))?;
-        match placement {
-            wire::Placement::SystemPrompt => prompt_modules.push(&module.source),
-            wire::Placement::Skills => skills.push(SkillAsset {
-                name: module.source.name.clone(),
-                bytes: module.source.bytes.clone(),
-            }),
-        }
-    }
-    prompt_modules.sort_by_key(|module| module_key(&module.name));
-    skills.sort_by_key(|skill| module_key(&skill.name));
-
-    // Each module stands under its name and its description, its front
-    // matter left out, a blank line between one module and the next.
-    let mut model_instructions = Vec::new();
-    for module in prompt_modules {
-        if !model_instructions.is_empty() {
+                model_instructions.push(b'\n');
+            }
+            match std::str::from_utf8(&module.bytes) {
+                Ok(text) => model_instructions
+                    .extend_from_slice(ModuleText::from(text).placed(&module.name).as_bytes()),
+                Err(_) => model_instructions.extend_from_slice(&module.bytes),
+            }
             if !model_instructions.ends_with(b"\n") {
                 model_instructions.push(b'\n');
             }
-            model_instructions.push(b'\n');
         }
-        match std::str::from_utf8(&module.bytes) {
-            Ok(text) => model_instructions
-                .extend_from_slice(ModuleText::read(text).placed(&module.name).as_bytes()),
-            Err(_) => model_instructions.extend_from_slice(&module.bytes),
-        }
-        if !model_instructions.ends_with(b"\n") {
-            model_instructions.push(b'\n');
-        }
+        Ok(WorkspaceImage {
+            model_instructions,
+            skills,
+        })
     }
-    Ok(WorkspaceImage {
-        model_instructions,
-        skills,
-    })
 }
 
-fn all_revisions(
-    repositories: &HashMap<wire::Repository, RepositoryIndex>,
-) -> Vec<(wire::Repository, wire::SourceRevision)> {
-    let mut revisions: Vec<_> = repositories
-        .iter()
-        .map(|(repository, index)| (repository.clone(), index.revision.clone()))
-        .collect();
-    revisions.sort_by_key(|(repository, _)| repository_key(repository));
-    revisions
+/// The observed repositories, by name.
+trait RevisionListing {
+    /// Every repository with its observed revision, in repository order.
+    fn all_revisions(&self) -> Vec<(wire::Repository, wire::SourceRevision)>;
 }
 
-fn generation_id(workspace: &wire::Workspace, image: &WorkspaceImage) -> wire::GenerationId {
-    let mut digest = Sha256::new();
-    hash_bytes(&mut digest, workspace.0 .0.as_bytes());
-    hash_bytes(&mut digest, &image.model_instructions);
-    for skill in &image.skills {
-        hash_bytes(&mut digest, kind_name(&skill.name.kind).as_bytes());
-        hash_bytes(&mut digest, skill.name.subject.0.as_bytes());
-        hash_bytes(&mut digest, &skill.name.version.0.to_le_bytes());
-        hash_bytes(&mut digest, &skill.bytes);
+impl RevisionListing for HashMap<wire::Repository, RepositoryIndex> {
+    fn all_revisions(&self) -> Vec<(wire::Repository, wire::SourceRevision)> {
+        let mut revisions: Vec<_> = self
+            .iter()
+            .map(|(repository, index)| (repository.clone(), index.revision.clone()))
+            .collect();
+        revisions.sort_by_key(|(repository, _)| repository.sort_key());
+        revisions
     }
-    wire::GenerationId(format!("sha256:{:x}", digest.finalize()))
 }
 
-fn hash_bytes(digest: &mut Sha256, bytes: &[u8]) {
-    digest.update((bytes.len() as u64).to_le_bytes());
-    digest.update(bytes);
+/// A workspace image that names its own generation.
+trait ImageIdentifying {
+    /// The generation id of this image as furnished to the workspace.
+    fn generation_id(&self, workspace: &wire::Workspace) -> wire::GenerationId;
 }
 
-fn deduplicate_preserving_order(names: Vec<wire::ModuleName>) -> Vec<wire::ModuleName> {
-    let mut seen = HashSet::new();
-    let mut names: Vec<_> = names
-        .into_iter()
-        .filter(|name| seen.insert(name.clone()))
-        .collect();
-    names.sort_by_key(module_key);
-    names
+impl ImageIdentifying for WorkspaceImage {
+    fn generation_id(&self, workspace: &wire::Workspace) -> wire::GenerationId {
+        let mut digest = Sha256::new();
+        digest.absorb(workspace.0 .0.as_bytes());
+        digest.absorb(&self.model_instructions);
+        for skill in &self.skills {
+            digest.absorb(skill.name.kind.directory_name().as_bytes());
+            digest.absorb(skill.name.subject.0.as_bytes());
+            digest.absorb(&skill.name.version.0.to_le_bytes());
+            digest.absorb(&skill.bytes);
+        }
+        wire::GenerationId(format!("sha256:{:x}", digest.finalize()))
+    }
 }
 
-fn module_key(name: &wire::ModuleName) -> String {
-    let rank = match name.kind {
-        wire::Kind::Spirit => 0,
-        wire::Kind::Intent => 1,
-        wire::Kind::Vision => 2,
-        wire::Kind::Knowledge => 3,
-        wire::Kind::Role => 4,
-    };
-    format!("{rank}:{}:{:020}", name.subject.0, name.version.0)
+/// A digest that takes bytes together with their length.
+trait Absorbing {
+    /// Takes the length of the bytes, then the bytes.
+    fn absorb(&mut self, bytes: &[u8]);
 }
 
-fn repository_key(repository: &wire::Repository) -> String {
-    repository.0 .0.clone()
+impl Absorbing for Sha256 {
+    fn absorb(&mut self, bytes: &[u8]) {
+        self.update((bytes.len() as u64).to_le_bytes());
+        self.update(bytes);
+    }
 }
 
-fn workspace_key(workspace: &wire::Workspace) -> String {
-    workspace.0 .0.clone()
+/// A list of module names, to be made a set.
+trait Deduplicating {
+    /// The names once each, in module order.
+    fn deduplicated(self) -> Vec<wire::ModuleName>;
+}
+
+impl Deduplicating for Vec<wire::ModuleName> {
+    fn deduplicated(self) -> Vec<wire::ModuleName> {
+        let mut seen = HashSet::new();
+        let mut names: Vec<_> = self
+            .into_iter()
+            .filter(|name| seen.insert(name.clone()))
+            .collect();
+        names.sort_by_key(|name| name.sort_key());
+        names
+    }
+}
+
+/// A name that sorts by a key of its own.
+trait SortKeyed {
+    /// The key the name sorts by.
+    fn sort_key(&self) -> String;
+}
+
+impl SortKeyed for wire::ModuleName {
+    fn sort_key(&self) -> String {
+        let rank = match self.kind {
+            wire::Kind::Spirit => 0,
+            wire::Kind::Intent => 1,
+            wire::Kind::Vision => 2,
+            wire::Kind::Knowledge => 3,
+            wire::Kind::Role => 4,
+        };
+        format!("{rank}:{}:{:020}", self.subject.0, self.version.0)
+    }
+}
+
+impl SortKeyed for wire::Repository {
+    fn sort_key(&self) -> String {
+        self.0 .0.clone()
+    }
+}
+
+impl SortKeyed for wire::Workspace {
+    fn sort_key(&self) -> String {
+        self.0 .0.clone()
+    }
 }
 
 #[cfg(test)]
@@ -929,7 +1145,7 @@ mod tests {
             modules: modules
                 .into_iter()
                 .map(|(name, bytes)| ModuleSource {
-                    relative_path: wire::RelativePath(expected_module_path(&name)),
+                    relative_path: wire::RelativePath(name.expected_path()),
                     placement: None,
                     name,
                     bytes: bytes.to_vec(),
@@ -986,11 +1202,11 @@ mod tests {
     #[test]
     fn module_path_is_exactly_kind_subject_version_md_and_snapshot_replacement_is_atomic() {
         let good = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/r", "one", vec![(good.clone(), b"old")]))
             .unwrap();
 
-        assert_eq!(expected_module_path(&good), "vision/nexus/0.md");
+        assert_eq!(good.expected_path(), "vision/nexus/0.md");
         for bad in [
             "vision/nexus.md",
             "vision/nexus/0.md/extra",
@@ -1026,7 +1242,7 @@ mod tests {
         let spirit = name(wire::Kind::Spirit, "core");
         let intent = name(wire::Kind::Intent, "design");
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot(
             "/r",
             "one",
@@ -1057,7 +1273,7 @@ mod tests {
     #[test]
     fn removed_and_restored_modules_recompute_from_persisted_request() {
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/r", "one", vec![(vision.clone(), b"one")]))
             .unwrap();
         let first = core
@@ -1092,7 +1308,7 @@ mod tests {
     #[test]
     fn ambiguity_refuses_candidate_and_preserves_prior_success() {
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/a", "a1", vec![(vision.clone(), b"a")]))
             .unwrap();
         let first = core
@@ -1122,7 +1338,7 @@ mod tests {
     fn failed_or_stale_publication_never_advances_success_and_remains_retryable() {
         let vision = name(wire::Kind::Vision, "nexus");
         let role = name(wire::Kind::Role, "worker");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot(
             "/r",
             "one",
@@ -1165,7 +1381,7 @@ mod tests {
     #[test]
     fn observed_revision_advances_separately_from_successful_revision() {
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/r", "one", vec![(vision.clone(), b"one")]))
             .unwrap();
         let plan = core
@@ -1191,7 +1407,7 @@ mod tests {
     #[test]
     fn identical_images_have_workspace_unique_generation_identity() {
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/r", "one", vec![(vision.clone(), b"same")]))
             .unwrap();
         let first = core
@@ -1208,7 +1424,7 @@ mod tests {
     fn pending_intent_binds_owner_config_basis_request_and_image_before_publish() {
         let spirit = name(wire::Kind::Spirit, "core");
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/a", "a1", vec![(spirit.clone(), b"spirit")]))
             .unwrap();
         core.observe(snapshot("/b", "b1", vec![(vision.clone(), b"vision")]))
@@ -1246,7 +1462,7 @@ mod tests {
     #[test]
     fn ownership_is_prevalidated_before_pending_or_prior_success_changes() {
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/r", "one", vec![(vision.clone(), b"one")]))
             .unwrap();
         let plan = core.prepare_furnish(request("/w", vec![vision])).unwrap();
@@ -1264,7 +1480,7 @@ mod tests {
     #[test]
     fn recovery_finalizes_only_exact_pointer_and_manifest_and_preserves_pending_otherwise() {
         let vision = name(wire::Kind::Vision, "nexus");
-        let mut core = BeliefCore::new();
+        let mut core = BeliefCore::default();
         core.observe(snapshot("/r", "one", vec![(vision.clone(), b"one")]))
             .unwrap();
         let plan = core.prepare_furnish(request("/w", vec![vision])).unwrap();
@@ -1303,7 +1519,7 @@ mod tests {
                 generation_id: publication.generation_id.clone(),
                 publication_revision: publication.intended_publication.0,
             }),
-            publication_manifest_option: Some(manifest_of(&publication)),
+            publication_manifest_option: Some(publication.manifest()),
         };
         assert!(matches!(
             core.recover_publication(&exact),

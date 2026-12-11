@@ -3,8 +3,9 @@
 //! selected at the prepared Place under its exclusion before a socket is bound or the store is
 //! opened.
 
+use belief_nexus_daemon::bootstrap::RunningUser;
 use belief_nexus_daemon::{
-    effective_user, BeliefMatrix, BootstrapError, Daemon, DaemonBootstrap, EmissionPort, MatrixOpening,
+    BeliefMatrix, BootstrapError, Daemon, DaemonBootstrap, EmissionPort, FileStarting, MatrixOpening,
     MemoryImage, MemoryStore, OrdinaryPeers, PreparesMemory, TranslatorSets,
 };
 use nexus_serving::{InstanceId, NexusBootstrap};
@@ -41,7 +42,7 @@ impl Tree {
 }
 
 fn user() -> translator::UserId {
-    translator::UserId(effective_user())
+    translator::UserId(NexusBootstrap::effective_user())
 }
 
 fn place(runtime: &Path, state: &Path) -> translator::Place {
@@ -125,7 +126,7 @@ fn a_legacy_only_state_directory_is_moved_intact_and_the_real_store_is_loaded_no
     let original = stored_image(&tree.legacy().join(MEMORY));
     let moved_bytes = std::fs::read(tree.legacy().join(MEMORY)).unwrap();
     let value = standard(&tree);
-    let path = value.prepared_memory(effective_user()).expect("prepared");
+    let path = value.prepared_memory(NexusBootstrap::effective_user()).expect("prepared");
     assert_eq!(path, tree.state().join(MEMORY));
     assert!(!tree.legacy().exists(), "the legacy directory is gone");
     assert_eq!(
@@ -152,7 +153,7 @@ fn a_legacy_only_state_directory_is_moved_intact_and_the_real_store_is_loaded_no
 fn current_only_and_neither_select_the_current_path_without_creating_the_file() {
     let tree = Tree::new();
     let value = standard(&tree);
-    let path = value.prepared_memory(effective_user()).expect("neither");
+    let path = value.prepared_memory(NexusBootstrap::effective_user()).expect("neither");
     assert!(tree.state().is_dir() && tree.runtime().is_dir());
     assert!(
         !path.exists(),
@@ -161,7 +162,7 @@ fn current_only_and_neither_select_the_current_path_without_creating_the_file() 
     let original = stored_image(&path);
     assert_eq!(
         value
-            .prepared_memory(effective_user())
+            .prepared_memory(NexusBootstrap::effective_user())
             .expect("current only"),
         path
     );
@@ -176,7 +177,7 @@ fn both_directories_are_a_typed_preparation_conflict_and_neither_is_changed() {
     std::fs::write(tree.legacy().join(MEMORY), b"legacy").unwrap();
     std::fs::write(tree.state().join(MEMORY), b"current").unwrap();
     let error = standard(&tree)
-        .prepared_memory(effective_user())
+        .prepared_memory(NexusBootstrap::effective_user())
         .unwrap_err();
     assert!(matches!(error, BootstrapError::Preparation(_)), "{error:?}");
     assert_eq!(
@@ -198,7 +199,7 @@ fn an_explicit_place_keeps_its_decoys_and_looks_for_no_legacy_directory() {
     std::fs::create_dir_all(tree.legacy()).unwrap();
     std::fs::write(tree.legacy().join(MEMORY), b"unrelated legacy").unwrap();
     let value = bootstrap(place(&tree.path().join("custom-run"), &state));
-    let path = value.prepared_memory(effective_user()).expect("explicit");
+    let path = value.prepared_memory(NexusBootstrap::effective_user()).expect("explicit");
     assert_eq!(path, state.join(MEMORY));
     assert_eq!(std::fs::read(state.join("decoy")).unwrap(), b"decoy");
     assert_eq!(
@@ -215,7 +216,7 @@ fn invalid_bootstraps(tree: &Tree) -> Vec<NexusBootstrap> {
     let mut unnormalized = standard(tree);
     unnormalized.place.runtime = translator::Runtime(format!("{}/./run", tree.path().display()));
     let mut other_login = standard(tree);
-    other_login.peer_identity.user_id = translator::UserId(effective_user() + 1);
+    other_login.peer_identity.user_id = translator::UserId(NexusBootstrap::effective_user() + 1);
     vec![unsafe_name, unnormalized, other_login]
 }
 
@@ -226,7 +227,7 @@ fn an_invalid_bootstrap_has_no_effect_through_the_library_either() {
         let place = value.place.clone();
         assert!(
             matches!(
-                value.prepared_memory(effective_user()),
+                value.prepared_memory(NexusBootstrap::effective_user()),
                 Err(BootstrapError::Refused(_))
             ),
             "{place:?}"

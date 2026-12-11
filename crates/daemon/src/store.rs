@@ -261,12 +261,20 @@ struct Changes<'image, Record> {
     after: &'image [Record],
 }
 
-impl<'image, Record: Kept> Changes<'image, Record> {
+/// The changes between two states of one table.
+trait Committing<'image, Record: Kept>: Sized {
+    /// The changes from the records before to the records after.
+    fn new(before: &'image [Record], after: &'image [Record]) -> Self;
+
+    /// Each record new to the table asserted, each changed one mutated, and each gone retracted.
+    fn into_commit(self, commit: AtomicCommit, table: TableReference<Record>) -> AtomicCommit;
+}
+
+impl<'image, Record: Kept> Committing<'image, Record> for Changes<'image, Record> {
     fn new(before: &'image [Record], after: &'image [Record]) -> Self {
         Self { before, after }
     }
 
-    /// Each record new to the table asserted, each changed one mutated, and each gone retracted.
     fn into_commit(self, mut commit: AtomicCommit, table: TableReference<Record>) -> AtomicCommit {
         for record in self.after {
             let key = record.record_key();

@@ -34,8 +34,14 @@ pub trait Watching {
     fn wait(&self) -> bool;
 }
 
-impl RepositoryWatch {
-    pub fn new() -> nix::Result<Self> {
+/// A watch opened over no repository yet.
+pub trait WatchOpening: Sized {
+    /// Opens the kernel's watch, over no directory yet.
+    fn new() -> nix::Result<Self>;
+}
+
+impl WatchOpening for RepositoryWatch {
+    fn new() -> nix::Result<Self> {
         Ok(Self {
             inotify: Inotify::init(InitFlags::IN_CLOEXEC)?,
             watched: Mutex::new(HashSet::new()),
@@ -49,7 +55,7 @@ impl Watching for RepositoryWatch {
             .watched
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for directory in GitDirectory::of(Path::new(&repository.0 .0)).watched() {
+        for directory in GitDirectory::from(Path::new(&repository.0 .0)).watched() {
             if watched.contains(&directory) {
                 continue;
             }
@@ -95,11 +101,11 @@ impl Watching for RepositoryWatch {
     }
 }
 
-impl GitDirectory {
+impl From<&Path> for GitDirectory {
     /// The Git directory of a checkout (`.git`, or the one a `.git` file
     /// names), or the repository itself when it is bare; a linked worktree's
     /// refs are its common directory's.
-    fn of(repository: &Path) -> Self {
+    fn from(repository: &Path) -> Self {
         let dot_git = repository.join(".git");
         let own = if dot_git.is_dir() {
             dot_git
@@ -116,7 +122,15 @@ impl GitDirectory {
             .unwrap_or(own);
         Self(common)
     }
+}
 
+/// A Git directory that names where its refs are written.
+trait DirectoryWatching {
+    /// The directories whose writing may move a main: its `refs/heads` and itself.
+    fn watched(&self) -> [PathBuf; 2];
+}
+
+impl DirectoryWatching for GitDirectory {
     fn watched(&self) -> [PathBuf; 2] {
         [self.0.join("refs").join("heads"), self.0.clone()]
     }
@@ -171,11 +185,11 @@ mod tests {
         let checkout = tempfile::tempdir().unwrap();
         git(checkout.path(), &["init", "-q", "-b", "main"]);
         assert_eq!(
-            GitDirectory::of(checkout.path()).0,
+            GitDirectory::from(checkout.path()).0,
             checkout.path().join(".git")
         );
         let bare = tempfile::tempdir().unwrap();
         git(bare.path(), &["init", "-q", "--bare", "-b", "main"]);
-        assert_eq!(GitDirectory::of(bare.path()).0, bare.path());
+        assert_eq!(GitDirectory::from(bare.path()).0, bare.path());
     }
 }

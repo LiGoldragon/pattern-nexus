@@ -105,7 +105,7 @@ fn serve_emissions(socket: &Path) {
     let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
         use emission_belief_nexus::Executing as _;
-        let executor = emission_belief_nexus::FileEmission::new(PathBuf::from("git")).unwrap();
+        let executor = emission_belief_nexus::FileEmission::try_from(PathBuf::from("git")).unwrap();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let request = stream.read_lane_frame(signal::MAXIMUM_SIGNAL_BYTES).unwrap();

@@ -123,6 +123,16 @@
         extraChecks =
           { pkgs, workspace, doc, ... }:
           let
+          # The two trait laws are read off the Rust text, so their check needs
+          # every .rs file plus the shell the check itself is written in.
+          lawSource = lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              path: type:
+              (type == "directory")
+              || (type == "regular" && lib.hasSuffix ".rs" path)
+              || (type == "regular" && lib.hasSuffix ".sh" path);
+          };
           # A committed generation, which begins with what ethos-zero generates
           # from its declaration.
           generated =
@@ -150,6 +160,14 @@
             meta-call-generated = generated "meta-call" ./crates/wire/ethos/meta-call.ethos ./crates/wire/src/generated/meta_call.rs;
             translator-generated = generated "translator" ./crates/translator/ethos/translator.ethos ./crates/translator/src/generated/translator.rs;
             matrix-generated = generated "matrix" ./crates/daemon/ethos/matrix.ethos ./crates/daemon/src/matrix.rs;
+            # `fn main()` is the only production free function, and every
+            # production method lives in a trait.
+            no-free-functions = pkgs.runCommand "belief-nexus-no-free-functions" { src = lawSource; } (
+              builtins.readFile ./checks/no-free-functions.sh
+            );
+            no-inherent-methods = pkgs.runCommand "belief-nexus-no-inherent-methods" { src = lawSource; } (
+              builtins.readFile ./checks/no-inherent-methods.sh
+            );
           };
       };
     in

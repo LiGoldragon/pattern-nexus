@@ -1,3 +1,4 @@
+use belief_nexus_daemon::server::NexusRunning;
 use nexus_serving::{BootstrapReading, NexusBootstrap};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,5 +9,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bootstrap
     };
     nix::unistd::close(0)?;
-    belief_nexus_daemon::server::run(bootstrap)
+    bootstrap.run()
 }
