@@ -1,11 +1,11 @@
 //! Startup of the Nexus from the bootstrap every Nexus starts with: the bootstrap is validated
-//! before any effect, and the memory file, `belief.matrix` in the Place's state directory, is
+//! before any effect, and the Matrix file, `belief.matrix` in the Place's state directory, is
 //! selected at the prepared Place under its exclusion before a socket is bound or the store is
 //! opened.
 
 use belief_nexus_daemon::{
-    effective_user, BootstrapError, Daemon, DaemonBootstrap, EmissionPort, FileMemory, MemoryImage,
-    MemoryStore, PreparesMemory,
+    effective_user, BeliefMatrix, BootstrapError, Daemon, DaemonBootstrap, EmissionPort, MatrixOpening,
+    MemoryImage, MemoryStore, OrdinaryPeers, PreparesMemory, TranslatorSets,
 };
 use nexus_serving::{InstanceId, NexusBootstrap};
 use emission_belief_nexus as emission;
@@ -14,8 +14,6 @@ use signal::{ByteViewable, FrameBody, FrameCapacity, FrameWriting, Signalizable}
 use signal_belief_nexus as wire;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Tree {
@@ -71,38 +69,45 @@ fn bootstrap(place: translator::Place) -> NexusBootstrap {
     }
 }
 
-/// The memory file every Belief Nexus keeps, and the legacy name it is renamed from.
+/// The Matrix file every Belief Nexus keeps.
 const MEMORY: &str = "belief.matrix";
-const LEGACY_MEMORY: &str = "belief.sema";
 
 fn standard(tree: &Tree) -> NexusBootstrap {
     bootstrap(place(&tree.runtime(), &tree.state()))
 }
 
-fn image_bytes(path: &Path) -> Vec<u8> {
+/// Writes a real store at `path` through the Matrix, and returns the image it holds.
+fn stored_image(path: &Path) -> MemoryImage {
     let image = MemoryImage {
         owner: wire::Owner::Login(user()),
         configuration: belief_nexus_daemon::Configuration {
-            revision: meta::ConfigurationRevision(0),
-            subscriber_capacity: None,
-            ordinary_peers: wire::PeerList(Vec::new()),
-            meta_peers: None,
-            layouts: Vec::new(),
-            placements: Vec::new(),
-            retention: meta::RetentionPolicy::KeepAll,
-            nexus_frame_capacity: None,
-            nexus_transport_timeout: None,
-            translator_sets: Vec::new(),
+            configuration_revision: meta::ConfigurationRevision(0),
+            subscriber_capacity_option: None,
+            ordinary_peers: OrdinaryPeers(wire::PeerList(Vec::new())),
+            meta_peers_option: None,
+            harness_layout_vector: Vec::new(),
+            placement_default_vector: Vec::new(),
+            retention_policy: meta::RetentionPolicy::KeepAll,
+            nexus_frame_capacity_option: None,
+            nexus_transport_timeout_option: None,
+            translator_sets: TranslatorSets(Vec::new()),
         },
         repositories: Vec::new(),
         workspaces: Vec::new(),
         cleanup_maintenance: Vec::new(),
         next_event_sequence: 1,
     };
-    FileMemory::new(path.to_path_buf())
-        .store(&image)
-        .expect("write a real store");
-    std::fs::read(path).expect("read the store back")
+    let mut matrix = BeliefMatrix::open(path).expect("open a Matrix");
+    matrix.store(&image).expect("write a real store");
+    image
+}
+
+/// What the Matrix at `path` holds now, opened and read afresh.
+fn loaded_image(path: &Path) -> Option<MemoryImage> {
+    BeliefMatrix::open(path)
+        .expect("open the Matrix")
+        .load()
+        .expect("load the Matrix")
 }
 
 struct NoEmission;
@@ -113,48 +118,34 @@ impl EmissionPort for NoEmission {
     }
 }
 
-fn is_root() -> bool {
-    effective_user() == 0
-}
-
 #[test]
 fn a_legacy_only_state_directory_is_moved_intact_and_the_real_store_is_loaded_not_replaced() {
     let tree = Tree::new();
     std::fs::create_dir_all(tree.legacy()).unwrap();
-    let original = image_bytes(&tree.legacy().join(MEMORY));
+    let original = stored_image(&tree.legacy().join(MEMORY));
+    let moved_bytes = std::fs::read(tree.legacy().join(MEMORY)).unwrap();
     let value = standard(&tree);
     let path = value.prepared_memory(effective_user()).expect("prepared");
     assert_eq!(path, tree.state().join(MEMORY));
     assert!(!tree.legacy().exists(), "the legacy directory is gone");
     assert_eq!(
         std::fs::read(&path).unwrap(),
-        original,
+        moved_bytes,
         "bytes preserved by the move"
+    );
+    assert_eq!(
+        loaded_image(&path).as_ref(),
+        Some(&original),
+        "the store survived the move"
     );
     let daemon = Daemon::start_file(DaemonBootstrap { nexus: value }, NoEmission)
         .expect("start over the moved store");
     drop(daemon);
     assert_eq!(
-        std::fs::read(&path).unwrap(),
-        original,
+        loaded_image(&path).as_ref(),
+        Some(&original),
         "the store was loaded, not replaced by a fresh one"
     );
-}
-
-#[test]
-fn a_sole_sema_file_is_renamed_to_the_current_name_and_a_repeat_changes_nothing() {
-    let tree = Tree::new();
-    std::fs::create_dir_all(tree.state()).unwrap();
-    let original = image_bytes(&tree.state().join(LEGACY_MEMORY));
-    let value = standard(&tree);
-    let path = value.prepared_memory(effective_user()).expect("selected");
-    assert!(!tree.state().join(LEGACY_MEMORY).exists());
-    assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert_eq!(
-        value.prepared_memory(effective_user()).expect("repeat"),
-        path
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
 #[test]
@@ -167,34 +158,14 @@ fn current_only_and_neither_select_the_current_path_without_creating_the_file() 
         !path.exists(),
         "a fresh place makes no store before the daemon opens it"
     );
-    let original = image_bytes(&path);
+    let original = stored_image(&path);
     assert_eq!(
         value
             .prepared_memory(effective_user())
             .expect("current only"),
         path
     );
-    assert_eq!(std::fs::read(&path).unwrap(), original);
-}
-
-#[test]
-fn both_files_are_a_typed_conflict_and_neither_is_changed() {
-    let tree = Tree::new();
-    std::fs::create_dir_all(tree.state()).unwrap();
-    std::fs::write(tree.state().join(MEMORY), b"current").unwrap();
-    std::fs::write(tree.state().join(LEGACY_MEMORY), b"legacy").unwrap();
-    let error = standard(&tree)
-        .prepared_memory(effective_user())
-        .unwrap_err();
-    assert!(matches!(error, BootstrapError::MemoryFile(_)), "{error:?}");
-    assert_eq!(
-        std::fs::read(tree.state().join(MEMORY)).unwrap(),
-        b"current"
-    );
-    assert_eq!(
-        std::fs::read(tree.state().join(LEGACY_MEMORY)).unwrap(),
-        b"legacy"
-    );
+    assert_eq!(loaded_image(&path).as_ref(), Some(&original));
 }
 
 #[test]
@@ -215,64 +186,6 @@ fn both_directories_are_a_typed_preparation_conflict_and_neither_is_changed() {
     assert_eq!(
         std::fs::read(tree.state().join(MEMORY)).unwrap(),
         b"current"
-    );
-}
-
-#[test]
-fn a_failed_selection_is_recovered_by_a_retry_with_the_bytes_intact() {
-    if is_root() {
-        return;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let tree = Tree::new();
-    std::fs::create_dir_all(tree.state()).unwrap();
-    std::fs::write(tree.state().join(LEGACY_MEMORY), b"legacy bytes").unwrap();
-    std::fs::set_permissions(tree.state(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let value = standard(&tree);
-    let error = value.prepared_memory(effective_user());
-    std::fs::set_permissions(tree.state(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        matches!(
-            error,
-            Err(BootstrapError::Preparation(_)) | Err(BootstrapError::MemoryFile(_))
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        std::fs::read(tree.state().join(LEGACY_MEMORY)).unwrap(),
-        b"legacy bytes"
-    );
-    let path = value.prepared_memory(effective_user()).expect("retry");
-    assert_eq!(std::fs::read(path).unwrap(), b"legacy bytes");
-}
-
-#[test]
-fn concurrent_selections_of_one_standard_place_rename_once_and_none_fails() {
-    let tree = Tree::new();
-    std::fs::create_dir_all(tree.state()).unwrap();
-    std::fs::write(tree.state().join(LEGACY_MEMORY), b"legacy bytes").unwrap();
-    let value = Arc::new(standard(&tree));
-    let succeeded = Arc::new(AtomicUsize::new(0));
-    let handles: Vec<_> = (0..8)
-        .map(|_| {
-            let value = Arc::clone(&value);
-            let succeeded = Arc::clone(&succeeded);
-            std::thread::spawn(move || {
-                value
-                    .prepared_memory(effective_user())
-                    .expect("no error, in particular no ENOENT");
-                succeeded.fetch_add(1, Ordering::SeqCst);
-            })
-        })
-        .collect();
-    for handle in handles {
-        handle.join().unwrap();
-    }
-    assert_eq!(succeeded.load(Ordering::SeqCst), 8);
-    assert!(!tree.state().join(LEGACY_MEMORY).exists());
-    assert_eq!(
-        std::fs::read(tree.state().join(MEMORY)).unwrap(),
-        b"legacy bytes"
     );
 }
 

@@ -8,7 +8,7 @@ meta contracts live in `signal-belief-nexus` and
 A registered repository is read at its committed `refs/heads/main`. `Resolve`
 returns found and missing names; missing is partial success. `Furnish` returns
 `FurnishedPaths { SystemPromptPath, SkillsPath }`. A module can declare exact
-frontmatter `placement: system-prompt` or `placement: skills`; otherwise the
+frontmatter `placement: system` or `placement: on-demand`; otherwise the
 stored Kind default applies. The packaged deployment defaults Spirit and
 Intent to the bundle and Vision, Knowledge, and Role to skills. Invalid,
 duplicate, or non-scalar placement frontmatter is a typed refusal.
@@ -42,7 +42,9 @@ the text budget. Each CLI takes its datom alone: its place is the one
 `$XDG_CONFIG_HOME/nexus/belief.datom` (`~/.config/nexus/belief.datom`) names,
 `{ <place-name> }`, resolved under `$XDG_RUNTIME_DIR/nexus/`. Socket names are
 `belief.sock`, `belief-meta.sock`, `belief-translator.sock`, and
-`belief-meta-translator.sock`; The Matrix file is `belief.matrix` under State.
+`belief-meta-translator.sock`. The Matrix is `belief.matrix` under State, a
+matrix-engine store whose records `crates/daemon/ethos/matrix.ethos` declares:
+each registered source, each workspace, and the Nexus's own state.
 
 Text calls are owned by `Owner.Login(UserId)`, so separate CLI processes of the
 same login share repositories and workspaces. An authenticated direct signal

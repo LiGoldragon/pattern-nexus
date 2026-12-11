@@ -12,20 +12,21 @@ use belief_nexus_wire::meta_call;
 use nexus_serving::NexusBootstrap;
 use emission_belief_nexus as emission;
 use meta_signal_belief_nexus as meta;
-use rkyv::{Archive, Deserialize, Serialize};
-use signal::{ByteViewable, Restorable, Signal, Signalizable};
 use signal_belief_nexus as wire;
-use std::{
-    collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::Write,
-    path::PathBuf,
-};
+use std::{collections::HashMap, path::PathBuf};
 
 pub mod bootstrap;
-pub mod memory_files;
+#[path = "matrix.rs"]
+mod matrix;
 pub mod server;
+pub mod store;
 pub mod watch;
+
+pub use matrix::{
+    CleanupMaintenance, Configuration, EventSequence, MetaPeers, NexusFrameCapacity, NexusState, NexusTransportTimeout,
+    OrdinaryPeers, Source, SubscriberCapacity, SuccessfulGeneration, TranslatorSets, WorkspaceState,
+};
+pub use store::{BeliefMatrix, MatrixOpening};
 
 /// One frame of a subscription: the owner's furnished workspaces when it
 /// opens, then each furnishing.
@@ -39,16 +40,16 @@ pub struct DaemonBootstrap {
 fn rebuild_core(memory: &MemoryImage) -> Result<BeliefCore, ()> {
     let mut core = BeliefCore::new();
     for repository in &memory.repositories {
-        core.observe(repository.snapshot.clone().into())
+        core.observe(repository.source_snapshot.clone().into())
             .map_err(|_| ())?;
     }
     for workspace in &memory.workspaces {
-        if let Some(successful) = &workspace.successful {
+        if let Some(successful) = &workspace.furnished_workspace_option {
             if !core.restore_furnished(
-                workspace.request.clone(),
+                workspace.furnish_request.clone(),
                 successful.clone(),
                 workspace
-                    .successful_basis
+                    .repository_state_vector
                     .iter()
                     .map(|state| (state.repository.clone(), state.source_revision.clone()))
                     .collect(),
@@ -56,21 +57,21 @@ fn rebuild_core(memory: &MemoryImage) -> Result<BeliefCore, ()> {
                 return Err(());
             }
         }
-        if let Some(pending) = &workspace.pending {
-            let defaults = workspace.placement_defaults.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
+        if let Some(pending) = &workspace.publication_option {
+            let defaults = workspace.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
             let plan = core
-                .prepare_furnish_with_defaults(workspace.request.clone(), &defaults)
+                .prepare_furnish_with_defaults(workspace.furnish_request.clone(), &defaults)
                 .map_err(|_| ())?;
             let context = PublicationContext {
                 owner: workspace.owner.clone(),
                 configuration_revision: workspace.configuration_revision,
                 layout: workspace.layout.clone(),
-                retention_policy: workspace.retention.clone(),
+                retention_policy: workspace.retention_policy.clone(),
             };
             if &core.begin_publication(&plan, context).map_err(|_| ())? != pending {
                 return Err(());
             }
-        } else if workspace.successful.is_none() {
+        } else if workspace.furnished_workspace_option.is_none() {
             return Err(());
         }
     }
@@ -394,22 +395,22 @@ mod tests {
         MemoryImage {
             owner: wire::Owner::Login(translator::UserId(1000)),
             configuration: Configuration {
-                revision: meta::ConfigurationRevision(4),
-                subscriber_capacity: Some(1),
-                ordinary_peers: wire::PeerList(vec![peer.clone()]),
-                meta_peers: Some(wire::PeerList(vec![peer.clone()])),
-                layouts: vec![meta::HarnessLayout { harness: wire::Harness::Codex, layout: layout() }],
-                placements: vec![
+                configuration_revision: meta::ConfigurationRevision(4),
+                subscriber_capacity_option: Some(SubscriberCapacity(1)),
+                ordinary_peers: OrdinaryPeers(wire::PeerList(vec![peer.clone()])),
+                meta_peers_option: Some(MetaPeers(wire::PeerList(vec![peer.clone()]))),
+                harness_layout_vector: vec![meta::HarnessLayout { harness: wire::Harness::Codex, layout: layout() }],
+                placement_default_vector: vec![
                     meta::PlacementDefault { kind: wire::Kind::Spirit, placement: wire::Placement::SystemPrompt },
                     meta::PlacementDefault { kind: wire::Kind::Intent, placement: wire::Placement::SystemPrompt },
                     meta::PlacementDefault { kind: wire::Kind::Vision, placement: wire::Placement::Skills },
                     meta::PlacementDefault { kind: wire::Kind::Knowledge, placement: wire::Placement::Skills },
                     meta::PlacementDefault { kind: wire::Kind::Role, placement: wire::Placement::Skills },
                 ],
-                retention: meta::RetentionPolicy::KeepAll,
-                nexus_frame_capacity: Some(meta::ByteLimit(1_000_000)),
-                nexus_transport_timeout: Some(meta::Timeout(100)),
-                translator_sets: vec![
+                retention_policy: meta::RetentionPolicy::KeepAll,
+                nexus_frame_capacity_option: Some(NexusFrameCapacity(meta::ByteLimit(1_000_000))),
+                nexus_transport_timeout_option: Some(NexusTransportTimeout(meta::Timeout(100))),
+                translator_sets: TranslatorSets(vec![
                     meta::Set::NexusSocket(meta::SocketPath("ordinary".into())),
                     meta::Set::MetaNexusSocket(meta::SocketPath("meta".into())),
                     meta::Set::CallTimeout(meta::Timeout(100)),
@@ -418,7 +419,7 @@ mod tests {
                     meta::Set::TranslatorFrameCapacity(meta::ByteLimit(1_000_000)),
                     meta::Set::TranslatorTransportTimeout(meta::Timeout(100)),
                     meta::Set::GitExecutable(wire::ExecutablePath("git".into())),
-                ],
+                ]),
             },
             repositories: Vec::new(),
             workspaces: Vec::new(),
@@ -510,6 +511,22 @@ mod tests {
         }
     }
 
+    fn workspace_state(name: &str, owner: &wire::Owner) -> WorkspaceState {
+        let configuration = ready_memory().configuration;
+        WorkspaceState {
+            owner: owner.clone(),
+            furnish_request: furnish_request_named(name),
+            configuration_revision: configuration.configuration_revision,
+            layout: layout(),
+            placement_default_vector: configuration.placement_default_vector,
+            retention_policy: configuration.retention_policy,
+            furnished_workspace_option: None,
+            successful_generation_vector: Vec::new(),
+            repository_state_vector: Vec::new(),
+            publication_option: None,
+        }
+    }
+
     fn peer_owner(name: &str) -> wire::Owner {
         wire::Owner::Peer(translator::PeerId(name.into()))
     }
@@ -530,13 +547,13 @@ mod tests {
         let stored = daemon.workspace(workspace).unwrap();
         let mut core = rebuild_core(&daemon.memory).unwrap();
         core.observe(next.clone().into()).unwrap();
-        let defaults = stored.placement_defaults.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
-        let plan = core.prepare_furnish_with_defaults(stored.request.clone(), &defaults).unwrap();
+        let defaults = stored.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect();
+        let plan = core.prepare_furnish_with_defaults(stored.furnish_request.clone(), &defaults).unwrap();
         let publication = core.begin_publication(&plan, PublicationContext {
             owner: stored.owner.clone(),
             configuration_revision: stored.configuration_revision,
             layout: stored.layout.clone(),
-            retention_policy: stored.retention.clone(),
+            retention_policy: stored.retention_policy.clone(),
         }).unwrap();
         emission::Output::Published(emission::PublicationState {
             workspace: workspace.clone(),
@@ -565,7 +582,7 @@ mod tests {
         let furnished = daemon.handle(PublicCall { caller: second.clone(), query: wire::Input::Furnish(furnish_request()) });
         assert!(matches!(furnished, wire::Output::Furnished(_)), "same login lost ownership: {furnished:?}");
 
-        let current = daemon.memory.configuration.revision;
+        let current = daemon.memory.configuration.configuration_revision;
         let configured = daemon.configure(MetaCall { caller: second, query: meta::Input::Configure(meta::ConfigureRequest {
             configuration_revision_option: Some(current), set: meta::Set::SubscriberCapacity(200),
         }) });
@@ -573,10 +590,10 @@ mod tests {
         let unconditional = daemon.configure(MetaCall { caller: translator::Caller { user_id: translator::UserId(1000), process_id: translator::ProcessId(1001) }, query: meta::Input::Configure(meta::ConfigureRequest {
             configuration_revision_option: None, set: meta::Set::SubscriberCapacity(250),
         }) });
-        let expected_revision = daemon.memory.configuration.revision;
+        let expected_revision = daemon.memory.configuration.configuration_revision;
         assert!(matches!(unconditional, meta::Output::Configured(meta::ConfiguredState { configuration_revision, .. }) if configuration_revision == expected_revision));
         let refused = daemon.configure(MetaCall { caller: translator::Caller { user_id: translator::UserId(2000), process_id: translator::ProcessId(999) }, query: meta::Input::Configure(meta::ConfigureRequest {
-            configuration_revision_option: Some(daemon.memory.configuration.revision), set: meta::Set::SubscriberCapacity(300),
+            configuration_revision_option: Some(daemon.memory.configuration.configuration_revision), set: meta::Set::SubscriberCapacity(300),
         }) });
         assert!(matches!(refused, meta::Output::ConfigureRefused(meta::ConfigurationRefusal::NotAuthorized(_))));
     }
@@ -584,7 +601,7 @@ mod tests {
     #[test]
     fn exhausted_configuration_revision_refuses_before_mutating_persisted_memory() {
         let mut image = ready_memory();
-        image.configuration.revision = meta::ConfigurationRevision(i64::MAX);
+        image.configuration.configuration_revision = meta::ConfigurationRevision(i64::MAX);
         let expected = image.clone();
         let memory = FakeMemory { image: Some(image), ..Default::default() };
         let mut daemon = Daemon::start(bootstrap(), FakeEffects::default(), memory).unwrap();
@@ -607,7 +624,7 @@ mod tests {
     fn an_admitted_peer_resolves_over_a_repository_another_owner_registered() {
         let mut image = ready_memory();
         let peer_two = translator::PeerBinding { peer_id: translator::PeerId("other".into()), peer_identity: translator::PeerIdentity { user_id: translator::UserId(1000), process_id: translator::ProcessId(55) } };
-        image.configuration.ordinary_peers.0.push(peer_two);
+        image.configuration.ordinary_peers.0 .0.push(peer_two);
         let effects = FakeEffects {
             replies: [
                 emission::Output::Snapshotted(snapshot("one", "one")),
@@ -625,14 +642,37 @@ mod tests {
     }
 
     #[test]
-    fn file_memory_round_trips_typed_state() {
+    fn belief_matrix_round_trips_typed_state() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("memory.signal");
-        let mut memory = FileMemory::new(path.clone());
-        let image = ready_memory();
-        memory.store(&image).unwrap();
-        assert_eq!(memory.load().unwrap(), Some(image));
-        assert!(path.exists());
+        let path = directory.path().join("belief.matrix");
+        let mut image = ready_memory();
+        image.repositories = vec![
+            Source { owner: image.owner.clone(), source_snapshot: snapshot("one", "one") },
+            Source { owner: image.owner.clone(), source_snapshot: other_snapshot("two", "two") },
+        ];
+        image.workspaces = vec![
+            workspace_state("first", &image.owner),
+            workspace_state("second", &image.owner),
+        ];
+        let mut matrix = BeliefMatrix::open(&path).unwrap();
+        matrix.store(&image).unwrap();
+        drop(matrix);
+        let mut matrix = BeliefMatrix::open(&path).unwrap();
+        let loaded = matrix.load().unwrap().unwrap();
+        assert_eq!(loaded, image);
+        drop(matrix);
+
+        let mut changed = image.clone();
+        changed.repositories.remove(0);
+        changed.workspaces[1].retention_policy = meta::RetentionPolicy::KeepPrevious(meta::PositiveInteger(1));
+        changed.next_event_sequence = 7;
+        let mut matrix = BeliefMatrix::open(&path).unwrap();
+        matrix.load().unwrap();
+        matrix.store(&changed).unwrap();
+        drop(matrix);
+        let mut matrix = BeliefMatrix::open(&path).unwrap();
+        let loaded = matrix.load().unwrap().unwrap();
+        assert_eq!(loaded, changed);
     }
 
     #[test]
@@ -660,7 +700,7 @@ mod tests {
     fn startup_refuses_persisted_configuration_revision_below_its_generated_bound() {
         for invalid in [-1, i64::MIN] {
             let mut image = ready_memory();
-            image.configuration.revision = meta::ConfigurationRevision(invalid);
+            image.configuration.configuration_revision = meta::ConfigurationRevision(invalid);
             let committed = Arc::new(Mutex::new(None));
             let result = Daemon::start(
                 bootstrap(),
@@ -677,13 +717,13 @@ mod tests {
         }
 
         let mut zero = ready_memory();
-        zero.configuration.revision = meta::ConfigurationRevision(0);
+        zero.configuration.configuration_revision = meta::ConfigurationRevision(0);
         let daemon = Daemon::start(
             bootstrap(),
             FakeEffects::default(),
             FakeMemory { image: Some(zero), ..Default::default() },
         ).unwrap();
-        assert_eq!(daemon.memory.configuration.revision, meta::ConfigurationRevision(0));
+        assert_eq!(daemon.memory.configuration.configuration_revision, meta::ConfigurationRevision(0));
     }
 
     #[test]
@@ -709,7 +749,7 @@ mod tests {
             matches!(response, wire::Output::Registered(wire::RepositoryState { source_revision: wire::SourceRevision(ref value), .. }) if value == "two")
         );
         assert_eq!(
-            daemon.memory.repositories[0].snapshot.source_revision,
+            daemon.memory.repositories[0].source_snapshot.source_revision,
             wire::SourceRevision("two".into())
         );
     }
@@ -816,7 +856,7 @@ mod tests {
             }) if value == &repository() && revision == "one"
         ));
         assert_eq!(daemon.memory.repositories.len(), 1);
-        assert_eq!(daemon.memory.repositories[0].snapshot, snapshot("one", "one"));
+        assert_eq!(daemon.memory.repositories[0].source_snapshot, snapshot("one", "one"));
         assert_eq!(daemon.store.stores, 1);
         assert_eq!(daemon.store.image, Some(daemon.memory.clone()));
     }
@@ -855,9 +895,9 @@ mod tests {
                 if revision == "two"
         ));
         let stored = daemon.workspace(&workspace()).unwrap();
-        assert_eq!(stored.successful.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
-        assert!(stored.pending.is_none());
-        assert_eq!(stored.successful_basis, vec![wire::RepositoryState {
+        assert_eq!(stored.furnished_workspace_option.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
+        assert!(stored.publication_option.is_none());
+        assert_eq!(stored.repository_state_vector, vec![wire::RepositoryState {
             repository: repository(),
             source_revision: wire::SourceRevision("two".into()),
         }]);
@@ -871,7 +911,7 @@ mod tests {
 
         daemon.effects.replies.push_back(emission::Output::Snapshotted(next));
         assert!(daemon.observe_repositories().is_empty());
-        assert_eq!(daemon.workspace(&workspace()).unwrap().successful.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
+        assert_eq!(daemon.workspace(&workspace()).unwrap().furnished_workspace_option.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
     }
 
     #[test]
@@ -893,7 +933,7 @@ mod tests {
             daemon.handle(PublicCall { caller: caller(), query: wire::Input::Furnish(furnish_request()) }),
             wire::Output::Furnished(_)
         ));
-        let prior = daemon.workspace(&workspace()).unwrap().successful.clone().unwrap();
+        let prior = daemon.workspace(&workspace()).unwrap().furnished_workspace_option.clone().unwrap();
         let events = daemon.events.len();
         let next = snapshot("two", "two");
         daemon.effects.replies.extend([
@@ -911,8 +951,8 @@ mod tests {
             wire::Output::Registered(_)
         ));
         let stored = daemon.workspace(&workspace()).unwrap();
-        assert_eq!(stored.successful, Some(prior));
-        assert!(stored.pending.is_some());
+        assert_eq!(stored.furnished_workspace_option, Some(prior));
+        assert!(stored.publication_option.is_some());
         assert!(matches!(
             daemon.events.get(events..),
             Some([Event { frame: Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
@@ -987,9 +1027,9 @@ mod tests {
             response,
             wire::Output::MatrixAfterPublication(_)
         ));
-        assert!(daemon.memory.workspaces[0].pending.is_some());
+        assert!(daemon.memory.workspaces[0].publication_option.is_some());
         assert!(daemon.store.image.as_ref().unwrap().workspaces[0]
-            .pending
+            .publication_option
             .is_some());
     }
 
@@ -1016,7 +1056,7 @@ mod tests {
             query: wire::Input::Furnish(furnish_request()),
         });
         let durable = first.store.image.clone().unwrap();
-        let pending = durable.workspaces[0].pending.clone().unwrap();
+        let pending = durable.workspaces[0].publication_option.clone().unwrap();
         let inspection = emission::PublicationInspection {
             workspace: workspace(),
             publication_identity_option: Some(emission::PublicationIdentity {
@@ -1040,8 +1080,8 @@ mod tests {
             ..Default::default()
         };
         let second = Daemon::start(bootstrap(), effects, memory).unwrap();
-        assert!(second.memory.workspaces[0].pending.is_none());
-        assert!(second.memory.workspaces[0].successful.is_some());
+        assert!(second.memory.workspaces[0].publication_option.is_none());
+        assert!(second.memory.workspaces[0].furnished_workspace_option.is_some());
         assert!(second.effects.calls.iter().all(|query| {
             !matches!(query, emission::Input::Publish(_))
         }));
@@ -1065,7 +1105,7 @@ mod tests {
             daemon.handle(PublicCall { caller: caller(), query: wire::Input::Furnish(furnish_request()) }),
             wire::Output::Furnished(_)
         ));
-        let old = daemon.memory.workspaces[0].successful.clone().unwrap();
+        let old = daemon.memory.workspaces[0].furnished_workspace_option.clone().unwrap();
         let committed = Arc::new(Mutex::new(None));
         daemon.store.committed = Some(committed.clone());
         daemon.store.commit_then_panic_at = Some(daemon.store.stores + 1);
@@ -1074,9 +1114,9 @@ mod tests {
         assert!(panic.is_err(), "fixture must stop after the newer source snapshot is durable");
 
         let durable = committed.lock().unwrap().clone().unwrap();
-        assert_eq!(durable.repositories[0].snapshot.source_revision, wire::SourceRevision("two".into()));
-        assert_eq!(durable.workspaces[0].successful, Some(old.clone()));
-        assert!(durable.workspaces[0].pending.is_none());
+        assert_eq!(durable.repositories[0].source_snapshot.source_revision, wire::SourceRevision("two".into()));
+        assert_eq!(durable.workspaces[0].furnished_workspace_option, Some(old.clone()));
+        assert!(durable.workspaces[0].publication_option.is_none());
 
         let effects = FakeEffects { publish_from_query: true, ..Default::default() };
         let restarted = Daemon::start(
@@ -1085,10 +1125,10 @@ mod tests {
             FakeMemory { image: Some(durable), ..Default::default() },
         )
         .unwrap();
-        let recovered = restarted.memory.workspaces[0].successful.as_ref().unwrap();
+        let recovered = restarted.memory.workspaces[0].furnished_workspace_option.as_ref().unwrap();
         assert_ne!(recovered.generation_id, old.generation_id);
         assert_eq!(recovered.publication_revision, wire::PublicationRevision(2));
-        assert!(restarted.memory.workspaces[0].pending.is_none());
+        assert!(restarted.memory.workspaces[0].publication_option.is_none());
         assert_eq!(
             restarted.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count(),
             1
@@ -1120,7 +1160,7 @@ mod tests {
             ));
         }
         let mut durable = daemon.memory.clone();
-        durable.repositories[0].snapshot = snapshot("two", "two");
+        durable.repositories[0].source_snapshot = snapshot("two", "two");
 
         let restarted = Daemon::start(
             bootstrap(),
@@ -1133,8 +1173,8 @@ mod tests {
             2
         );
         assert!(restarted.memory.workspaces.iter().all(|workspace| {
-            workspace.pending.is_none()
-                && workspace.successful.as_ref().is_some_and(|value| value.publication_revision == wire::PublicationRevision(2))
+            workspace.publication_option.is_none()
+                && workspace.furnished_workspace_option.as_ref().is_some_and(|value| value.publication_revision == wire::PublicationRevision(2))
         }));
     }
 
@@ -1160,11 +1200,11 @@ mod tests {
             daemon.handle(PublicCall { caller: caller(), query: wire::Input::Furnish(furnish_request()) }),
             wire::Output::Furnished(_)
         ));
-        let prior = daemon.memory.workspaces[0].successful.clone().unwrap();
+        let prior = daemon.memory.workspaces[0].furnished_workspace_option.clone().unwrap();
         let mut durable = daemon.memory.clone();
-        durable.repositories.push(StoredRepository {
+        durable.repositories.push(Source {
             owner: wire::Owner::Login(caller().user_id),
-            snapshot: conflicting_snapshot("other", "ambiguous"),
+            source_snapshot: conflicting_snapshot("other", "ambiguous"),
         });
 
         let restarted = Daemon::start(
@@ -1173,8 +1213,8 @@ mod tests {
             FakeMemory { image: Some(durable), ..Default::default() },
         )
         .expect("settled success with newly ambiguous sources is retry refusal, not corrupt Memory");
-        assert_eq!(restarted.memory.workspaces[0].successful, Some(prior));
-        assert!(restarted.memory.workspaces[0].pending.is_none());
+        assert_eq!(restarted.memory.workspaces[0].furnished_workspace_option, Some(prior));
+        assert!(restarted.memory.workspaces[0].publication_option.is_none());
         assert!(restarted.events.iter().any(|event| matches!(
             event.frame,
             Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure { refusal_kind: wire::RefusalKind::Source, .. }))
@@ -1204,9 +1244,9 @@ mod tests {
             daemon.handle(PublicCall { caller: caller(), query: wire::Input::Furnish(furnish_request()) }),
             wire::Output::Furnished(_)
         ));
-        let prior = daemon.memory.workspaces[0].successful.clone().unwrap();
+        let prior = daemon.memory.workspaces[0].furnished_workspace_option.clone().unwrap();
         let mut durable = daemon.memory.clone();
-        durable.repositories[0].snapshot = snapshot("two", "two");
+        durable.repositories[0].source_snapshot = snapshot("two", "two");
 
         let failed = Daemon::start(
             bootstrap(),
@@ -1214,8 +1254,8 @@ mod tests {
             FakeMemory { image: Some(durable), fail_at: Some(1), ..Default::default() },
         )
         .unwrap();
-        assert_eq!(failed.memory.workspaces[0].successful, Some(prior));
-        assert!(failed.memory.workspaces[0].pending.is_none());
+        assert_eq!(failed.memory.workspaces[0].furnished_workspace_option, Some(prior));
+        assert!(failed.memory.workspaces[0].publication_option.is_none());
         assert!(failed.events.iter().any(|event| matches!(
             event.frame,
             Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure { refusal_kind: wire::RefusalKind::Matrix, .. }))
@@ -1233,9 +1273,9 @@ mod tests {
             recovered.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count(),
             1
         );
-        assert!(recovered.memory.workspaces[0].pending.is_none());
+        assert!(recovered.memory.workspaces[0].publication_option.is_none());
         assert_eq!(
-            recovered.memory.workspaces[0].successful.as_ref().unwrap().publication_revision,
+            recovered.memory.workspaces[0].furnished_workspace_option.as_ref().unwrap().publication_revision,
             wire::PublicationRevision(2)
         );
     }
@@ -1270,7 +1310,7 @@ mod tests {
         )
         .unwrap();
         assert!(restarted.effects.calls.is_empty());
-        assert!(restarted.memory.workspaces[0].pending.is_none());
+        assert!(restarted.memory.workspaces[0].publication_option.is_none());
     }
 
     #[test]
@@ -1335,7 +1375,7 @@ mod tests {
     #[test]
     fn last_reservable_event_precedes_exhaustion_without_partial_subscription() {
         let mut image = ready_memory();
-        image.configuration.subscriber_capacity = Some(2);
+        image.configuration.subscriber_capacity_option = Some(SubscriberCapacity(2));
         image.next_event_sequence = i64::MAX - 1;
         let mut daemon = Daemon::start(
             bootstrap(),
@@ -1472,7 +1512,7 @@ mod tests {
         assert_eq!(change.changed_modules.0, vec![module()]);
         assert_eq!(change.refurnished_workspaces.0, vec![workspace()]);
         assert_eq!(
-            daemon.memory.repositories[0].snapshot.source_revision,
+            daemon.memory.repositories[0].source_snapshot.source_revision,
             wire::SourceRevision("two".into())
         );
     }
@@ -1613,8 +1653,8 @@ mod tests {
     #[test]
     fn subscriptions_project_initial_and_future_events_to_workspace_owner() {
         let mut image = ready_memory();
-        image.configuration.subscriber_capacity = Some(3);
-        image.configuration.ordinary_peers.0.push(translator::PeerBinding {
+        image.configuration.subscriber_capacity_option = Some(SubscriberCapacity(3));
+        image.configuration.ordinary_peers.0 .0.push(translator::PeerBinding {
             peer_id: translator::PeerId("other".into()),
             peer_identity: translator::PeerIdentity {
                 user_id: translator::UserId(1000),
@@ -1721,7 +1761,7 @@ mod tests {
     #[test]
     fn cleanup_refusal_is_published_only_for_the_attempted_workspace_and_operation() {
         let mut image = ready_memory();
-        image.configuration.ordinary_peers.0.push(translator::PeerBinding {
+        image.configuration.ordinary_peers.0 .0.push(translator::PeerBinding {
             peer_id: translator::PeerId("other".into()),
             peer_identity: translator::PeerIdentity {
                 user_id: translator::UserId(1000),
@@ -1755,7 +1795,7 @@ mod tests {
                 wire::Output::Furnished(_)
             ));
         }
-        let furnished = daemon.workspace(&workspace_named("first")).unwrap().successful.clone().unwrap();
+        let furnished = daemon.workspace(&workspace_named("first")).unwrap().furnished_workspace_option.clone().unwrap();
         let maintenance = CleanupMaintenance {
             workspace: workspace_named("first"),
             generation_id: furnished.generation_id,
@@ -1861,8 +1901,8 @@ mod tests {
             Frame::Changed(wire::Furnishing::Changed(change)) => change.refurnished_workspaces.0.is_empty(),
             _ => false,
         }));
-        assert!(daemon.memory.workspaces[0].pending.is_some());
-        assert!(daemon.memory.workspaces[0].successful.is_some());
+        assert!(daemon.memory.workspaces[0].publication_option.is_some());
+        assert!(daemon.memory.workspaces[0].furnished_workspace_option.is_some());
         let reconnect = daemon.subscribe(wire::Owner::Login(caller().user_id)).unwrap_err();
         assert!(matches!(reconnect, wire::Refusal::SubscriberCapacityReached(1)));
         daemon.unsubscribe(subscription.id);
@@ -1987,8 +2027,8 @@ mod tests {
             wire::Output::Refused(wire::Refusal::File(_))
         ));
 
-        let first_publication = daemon.workspace(&first).unwrap().pending.clone().unwrap();
-        let second_publication = daemon.workspace(&second).unwrap().pending.clone().unwrap();
+        let first_publication = daemon.workspace(&first).unwrap().publication_option.clone().unwrap();
+        let second_publication = daemon.workspace(&second).unwrap().publication_option.clone().unwrap();
         let expected_memory = daemon.memory.clone();
         let expected_store_image = daemon.store.image.clone();
         let expected_stores = daemon.store.stores;
@@ -2103,8 +2143,8 @@ mod tests {
             wire::Output::Refused(wire::Refusal::File(_))
         ));
 
-        let first_publication = daemon.workspace(&first).unwrap().pending.clone().unwrap();
-        let second_publication = daemon.workspace(&second).unwrap().pending.clone().unwrap();
+        let first_publication = daemon.workspace(&first).unwrap().publication_option.clone().unwrap();
+        let second_publication = daemon.workspace(&second).unwrap().publication_option.clone().unwrap();
         let expected_memory = daemon.memory.clone();
         let expected_store_image = daemon.store.image.clone();
         let expected_stores = daemon.store.stores;
@@ -2184,7 +2224,7 @@ mod tests {
     #[test]
     fn unrelated_repository_retry_failure_exposes_only_workspace_and_category() {
         let mut image = ready_memory();
-        image.configuration.subscriber_capacity = Some(2);
+        image.configuration.subscriber_capacity_option = Some(SubscriberCapacity(2));
         let effects = FakeEffects {
             replies: [
                 emission::Output::Snapshotted(snapshot("one", "one")),
@@ -2313,7 +2353,7 @@ mod tests {
             ..Default::default()
         };
         let mut image = ready_memory();
-        image.configuration.ordinary_peers.0.push(translator::PeerBinding {
+        image.configuration.ordinary_peers.0 .0.push(translator::PeerBinding {
             peer_id: translator::PeerId("other".into()),
             peer_identity: translator::PeerIdentity {
                 user_id: translator::UserId(1000),
@@ -2354,7 +2394,7 @@ mod tests {
             ..Default::default()
         };
         let mut image = ready_memory();
-        image.configuration.retention =
+        image.configuration.retention_policy =
             meta::RetentionPolicy::KeepPrevious(meta::PositiveInteger(1));
         let memory = FakeMemory {
             image: Some(image),
@@ -2372,10 +2412,10 @@ mod tests {
             query: wire::Input::Furnish(furnish_request()),
         });
         assert!(matches!(response, wire::Output::Furnished(_)));
-        assert!(daemon.memory.workspaces[0].successful.is_some());
+        assert!(daemon.memory.workspaces[0].furnished_workspace_option.is_some());
         assert_eq!(daemon.memory.cleanup_maintenance.len(), 1);
         assert_eq!(daemon.memory.cleanup_maintenance[0].publication_revision, wire::PublicationRevision(1));
-        assert!(daemon.memory.workspaces[0].pending.is_none());
+        assert!(daemon.memory.workspaces[0].publication_option.is_none());
         assert!(daemon
             .events
             .iter()
@@ -2394,7 +2434,7 @@ mod tests {
             .push_back(emission::Output::Snapshotted(snapshot("one", "one")));
         daemon.observe_repositories();
         assert!(daemon.memory.cleanup_maintenance.is_empty());
-        assert!(daemon.memory.workspaces[0].successful.is_some());
+        assert!(daemon.memory.workspaces[0].furnished_workspace_option.is_some());
     }
 }
 
@@ -2405,11 +2445,10 @@ pub enum BootstrapError {
     CorruptState,
     Refused(bootstrap::BootstrapRefusal),
     Preparation(String),
-    MemoryFile(String),
 }
 
-/// The one memory path of a bootstrap, after it is validated, its Place prepared and its memory
-/// file selected under the same exclusion. Nothing is bound or opened before this succeeds.
+/// The one Matrix path of a bootstrap, after it is validated and its Place prepared. Nothing is
+/// bound or opened before this succeeds.
 pub trait PreparesMemory {
     fn prepared_memory(&self, effective_user: i64) -> Result<PathBuf, BootstrapError>;
 }
@@ -2417,18 +2456,16 @@ pub trait PreparesMemory {
 impl PreparesMemory for NexusBootstrap {
     fn prepared_memory(&self, effective_user: i64) -> Result<PathBuf, BootstrapError> {
         use bootstrap::Validating;
-        use memory_files::{MemoryFileSelecting, MemoryFilesFromCurrent};
         use translator::placement::{Held, ScopedPreparation};
         self.validated(effective_user).map_err(BootstrapError::Refused)?;
         validate_bootstrap(self)?;
         self.place
             .with_prepared_place(|prepared| {
-                let current = prepared.state().join(belief_nexus_wire::memory_file().0);
-                memory_files::MemoryFiles::from_current(current).select()
+                Ok::<_, std::convert::Infallible>(prepared.state().join(belief_nexus_wire::memory_file().0))
             })
             .map_err(|held| match held {
                 Held::Preparation(error) => BootstrapError::Preparation(error.to_string()),
-                Held::Operation(error) => BootstrapError::MemoryFile(error.to_string()),
+                Held::Operation(never) => match never {},
             })
     }
 }
@@ -2449,54 +2486,10 @@ pub trait MemoryStore {
     fn store(&mut self, image: &MemoryImage) -> Result<(), MemoryError>;
 }
 
-pub struct FileMemory {
-    path: PathBuf,
-}
-
-impl FileMemory {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
-
-impl<E: EmissionPort> Daemon<E, FileMemory> {
+impl<E: EmissionPort> Daemon<E, BeliefMatrix> {
     pub fn start_file(bootstrap: DaemonBootstrap, effects: E) -> Result<Self, BootstrapError> {
-        let store = FileMemory::new(bootstrap.nexus.prepared_memory(effective_user())?);
+        let store = BeliefMatrix::open(&bootstrap.nexus.prepared_memory(effective_user())?).map_err(BootstrapError::Memory)?;
         Self::start(bootstrap, effects, store)
-    }
-}
-
-impl MemoryStore for FileMemory {
-    fn load(&mut self) -> Result<Option<MemoryImage>, MemoryError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(MemoryError::Unavailable),
-        };
-        Signal::<MemoryImage>::from(bytes)
-            .restore()
-            .map(Some)
-            .map_err(|_| MemoryError::Corrupt)
-    }
-
-    fn store(&mut self, image: &MemoryImage) -> Result<(), MemoryError> {
-        let parent = self.path.parent().ok_or(MemoryError::Unavailable)?;
-        fs::create_dir_all(parent).map_err(|_| MemoryError::Unavailable)?;
-        let encoded = image.signalize().map_err(|_| MemoryError::Corrupt)?;
-        let temporary = parent.join(format!(".belief-memory-{}.pending", std::process::id()));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|_| MemoryError::Unavailable)?;
-        file.write_all(encoded.bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|_| MemoryError::Unavailable)?;
-        fs::rename(&temporary, &self.path).map_err(|_| MemoryError::Unavailable)?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| MemoryError::Unavailable)
     }
 }
 
@@ -2504,46 +2497,32 @@ pub trait EmissionPort {
     fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAttemptOutcome;
 }
 
-#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct Configuration {
-    pub revision: meta::ConfigurationRevision,
-    pub subscriber_capacity: Option<i64>,
-    pub ordinary_peers: wire::PeerList,
-    pub meta_peers: Option<wire::PeerList>,
-    pub layouts: Vec<meta::HarnessLayout>,
-    pub placements: Vec<meta::PlacementDefault>,
-    pub retention: meta::RetentionPolicy,
-    pub nexus_frame_capacity: Option<meta::ByteLimit>,
-    pub nexus_transport_timeout: Option<meta::Timeout>,
-    pub translator_sets: Vec<meta::Set>,
-}
-
 impl Configuration {
     fn empty() -> Self {
         Self {
-            revision: meta::ConfigurationRevision(0),
-            subscriber_capacity: None,
-            ordinary_peers: wire::PeerList(Vec::new()),
-            meta_peers: None,
-            layouts: Vec::new(),
-            placements: Vec::new(),
-            retention: meta::RetentionPolicy::KeepAll,
-            nexus_frame_capacity: None,
-            nexus_transport_timeout: None,
-            translator_sets: Vec::new(),
+            configuration_revision: meta::ConfigurationRevision(0),
+            subscriber_capacity_option: None,
+            ordinary_peers: OrdinaryPeers(wire::PeerList(Vec::new())),
+            meta_peers_option: None,
+            harness_layout_vector: Vec::new(),
+            placement_default_vector: Vec::new(),
+            retention_policy: meta::RetentionPolicy::KeepAll,
+            nexus_frame_capacity_option: None,
+            nexus_transport_timeout_option: None,
+            translator_sets: TranslatorSets(Vec::new()),
         }
     }
 
     fn missing(&self) -> Vec<meta::SettingName> {
         let mut missing = Vec::new();
-        if self.subscriber_capacity.is_none() {
+        if self.subscriber_capacity_option.is_none() {
             missing.push(meta::SettingName::SubscriberCapacity);
         }
-        if self.meta_peers.is_none() {
+        if self.meta_peers_option.is_none() {
             missing.push(meta::SettingName::MetaPeers);
         }
-        if self.nexus_frame_capacity.is_none() { missing.push(meta::SettingName::NexusFrameCapacity); }
-        if self.nexus_transport_timeout.is_none() { missing.push(meta::SettingName::NexusTransportTimeout); }
+        if self.nexus_frame_capacity_option.is_none() { missing.push(meta::SettingName::NexusFrameCapacity); }
+        if self.nexus_transport_timeout_option.is_none() { missing.push(meta::SettingName::NexusTransportTimeout); }
         missing.extend(self.translator_missing());
         missing
     }
@@ -2556,14 +2535,14 @@ impl Configuration {
             meta::SettingName::TranslatorTransportTimeout,
             meta::SettingName::GitExecutable,
         ];
-        required.into_iter().filter(|name| !self.translator_sets.iter().any(|set| &setting_name(set) == name)).collect()
+        required.into_iter().filter(|name| !self.translator_sets.0.iter().any(|set| &setting_name(set) == name)).collect()
     }
 
     fn translator_configuration(&self) -> meta::TranslatorConfiguration {
         let missing = self.translator_missing();
         meta::TranslatorConfiguration {
-            configuration_revision: self.revision,
-            set_vector: self.translator_sets.clone(),
+            configuration_revision: self.configuration_revision,
+            set_vector: self.translator_sets.0.clone(),
             readiness: if missing.is_empty() { meta::Readiness::Ready } else { meta::Readiness::Awaiting(unkeyed_addresses(missing)) },
         }
     }
@@ -2572,17 +2551,17 @@ impl Configuration {
     /// readiness they make.
     fn current(&self) -> meta::CurrentConfiguration {
         let mut sets: Vec<meta::Set> = Vec::new();
-        sets.extend(self.subscriber_capacity.map(meta::Set::SubscriberCapacity));
-        sets.extend(self.ordinary_peers.0.iter().cloned().map(meta::Set::Peer));
-        sets.extend(self.meta_peers.clone().map(meta::Set::MetaPeers));
-        sets.extend(self.layouts.iter().cloned().map(meta::Set::HarnessLayout));
-        sets.extend(self.placements.iter().cloned().map(meta::Set::PlacementDefault));
-        sets.push(meta::Set::GenerationRetention(self.retention.clone()));
-        sets.extend(self.nexus_frame_capacity.map(meta::Set::NexusFrameCapacity));
-        sets.extend(self.nexus_transport_timeout.map(meta::Set::NexusTransportTimeout));
-        sets.extend(self.translator_sets.iter().cloned());
+        sets.extend(self.subscriber_capacity_option.map(|capacity| meta::Set::SubscriberCapacity(capacity.0)));
+        sets.extend(self.ordinary_peers.0 .0.iter().cloned().map(meta::Set::Peer));
+        sets.extend(self.meta_peers_option.clone().map(|peers| meta::Set::MetaPeers(peers.0)));
+        sets.extend(self.harness_layout_vector.iter().cloned().map(meta::Set::HarnessLayout));
+        sets.extend(self.placement_default_vector.iter().cloned().map(meta::Set::PlacementDefault));
+        sets.push(meta::Set::GenerationRetention(self.retention_policy.clone()));
+        sets.extend(self.nexus_frame_capacity_option.as_ref().map(|capacity| meta::Set::NexusFrameCapacity(capacity.0)));
+        sets.extend(self.nexus_transport_timeout_option.as_ref().map(|timeout| meta::Set::NexusTransportTimeout(timeout.0)));
+        sets.extend(self.translator_sets.0.iter().cloned());
         meta::CurrentConfiguration {
-            configuration_revision: self.revision,
+            configuration_revision: self.configuration_revision,
             set_vector: sets,
             readiness: self.readiness(),
         }
@@ -2602,53 +2581,22 @@ impl Configuration {
     }
 
     fn layout_for(&self, harness: &wire::Harness) -> Option<meta::Layout> {
-        self.layouts.iter().find(|value| &value.harness == harness).map(|value| value.layout.clone())
+        self.harness_layout_vector.iter().find(|value| &value.harness == harness).map(|value| value.layout.clone())
     }
 
     fn placement_defaults(&self) -> HashMap<wire::Kind, wire::Placement> {
-        self.placements.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect()
+        self.placement_default_vector.iter().map(|value| (value.kind.clone(), value.placement.clone())).collect()
     }
 }
 
-#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct StoredRepository {
-    pub owner: wire::Owner,
-    pub snapshot: emission::SourceSnapshot,
-}
-
-#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct StoredWorkspace {
-    pub owner: wire::Owner,
-    pub request: wire::FurnishRequest,
-    pub configuration_revision: meta::ConfigurationRevision,
-    pub layout: meta::Layout,
-    pub placement_defaults: Vec<meta::PlacementDefault>,
-    pub retention: meta::RetentionPolicy,
-    pub successful: Option<wire::FurnishedWorkspace>,
-    pub successful_history: Vec<SuccessfulGeneration>,
-    pub successful_basis: Vec<wire::RepositoryState>,
-    pub pending: Option<emission::Publication>,
-}
-
-#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SuccessfulGeneration {
-    pub generation_id: wire::GenerationId,
-    pub publication_revision: wire::PublicationRevision,
-}
-
-#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct CleanupMaintenance {
-    pub workspace: wire::Workspace,
-    pub generation_id: wire::GenerationId,
-    pub publication_revision: wire::PublicationRevision,
-}
-
-#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// What the Nexus holds while it runs, which its Matrix keeps: the Nexus's own state, every
+/// registered source, and every workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryImage {
     pub owner: wire::Owner,
     pub configuration: Configuration,
-    pub repositories: Vec<StoredRepository>,
-    pub workspaces: Vec<StoredWorkspace>,
+    pub repositories: Vec<Source>,
+    pub workspaces: Vec<WorkspaceState>,
     pub cleanup_maintenance: Vec<CleanupMaintenance>,
     pub next_event_sequence: i64,
 }
@@ -2709,7 +2657,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         let loaded = store.load().map_err(BootstrapError::Memory)?;
         let bootstrap_owner = bootstrap::Owning::owner(&bootstrap.nexus);
         let memory = loaded.clone().unwrap_or_else(|| MemoryImage::empty(bootstrap_owner));
-        if memory.next_event_sequence < 1 || memory.configuration.revision.0 < 0 {
+        if memory.next_event_sequence < 1 || memory.configuration.configuration_revision.0 < 0 {
             return Err(BootstrapError::CorruptState);
         }
         if loaded.is_none() {
@@ -2738,7 +2686,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             let Some(stored) = self.workspace(&workspace).cloned() else {
                 continue;
             };
-            if stored.pending.is_some() {
+            if stored.publication_option.is_some() {
                 continue;
             }
             let owner = stored.owner.clone();
@@ -2748,7 +2696,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                     user_id: translator::UserId(0),
                     process_id: translator::ProcessId(0),
                 },
-                stored.request,
+                stored.furnish_request,
             ) {
                 self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
                     workspace,
@@ -2759,7 +2707,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     }
 
     fn emit_effect(&mut self, query: emission::Input) -> emission::Output {
-        let revision = self.memory.configuration.revision;
+        let revision = self.memory.configuration.configuration_revision;
         let attempt = emission::EmissionAttempt {
             configuration_revision: revision,
             translator_configuration: self.memory.configuration.translator_configuration(),
@@ -2823,7 +2771,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         self.memory
             .repositories
             .iter()
-            .map(|stored| stored.snapshot.repository.clone())
+            .map(|stored| stored.source_snapshot.repository.clone())
             .collect()
     }
 
@@ -2840,12 +2788,12 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             }
         };
         if request.configuration_revision_option.as_ref().is_some_and(|expected|
-            expected != &self.memory.configuration.revision)
+            expected != &self.memory.configuration.configuration_revision)
         {
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::StaleRevision(
                 meta::StaleRevision {
                     configuration_revision_option: request.configuration_revision_option,
-                    configuration_revision: self.memory.configuration.revision,
+                    configuration_revision: self.memory.configuration.configuration_revision,
                 },
             ));
         }
@@ -2868,46 +2816,46 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 },
             ));
         }
-        let Some(next_revision) = self.memory.configuration.revision.0.checked_add(1) else {
+        let Some(next_revision) = self.memory.configuration.configuration_revision.0.checked_add(1) else {
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Unavailable);
         };
         let previous = self.memory.configuration.clone();
         match &set {
             meta::Set::SubscriberCapacity(value) => {
-                self.memory.configuration.subscriber_capacity = Some(*value)
+                self.memory.configuration.subscriber_capacity_option = Some(SubscriberCapacity(*value))
             }
             meta::Set::Peer(binding) => {
-                let peers = &mut self.memory.configuration.ordinary_peers.0;
+                let peers = &mut self.memory.configuration.ordinary_peers.0 .0;
                 peers.retain(|current| current.peer_id != binding.peer_id);
                 peers.push(binding.clone());
             }
             meta::Set::RemovePeer(peer_id) => {
-                self.memory.configuration.ordinary_peers.0.retain(|current| &current.peer_id != peer_id);
+                self.memory.configuration.ordinary_peers.0 .0.retain(|current| &current.peer_id != peer_id);
             }
             meta::Set::MetaPeers(value) => {
-                self.memory.configuration.meta_peers = Some(value.clone())
+                self.memory.configuration.meta_peers_option = Some(MetaPeers(value.clone()))
             }
             meta::Set::HarnessLayout(value) => {
-                self.memory.configuration.layouts.retain(|current| current.harness != value.harness);
-                self.memory.configuration.layouts.push(value.clone());
+                self.memory.configuration.harness_layout_vector.retain(|current| current.harness != value.harness);
+                self.memory.configuration.harness_layout_vector.push(value.clone());
             }
             meta::Set::PlacementDefault(value) => {
-                self.memory.configuration.placements.retain(|current| current.kind != value.kind);
-                self.memory.configuration.placements.push(value.clone());
+                self.memory.configuration.placement_default_vector.retain(|current| current.kind != value.kind);
+                self.memory.configuration.placement_default_vector.push(value.clone());
             }
             meta::Set::GenerationRetention(value) => {
-                self.memory.configuration.retention = value.clone()
+                self.memory.configuration.retention_policy = value.clone()
             }
-            meta::Set::NexusFrameCapacity(value) => self.memory.configuration.nexus_frame_capacity = Some(*value),
-            meta::Set::NexusTransportTimeout(value) => self.memory.configuration.nexus_transport_timeout = Some(*value),
+            meta::Set::NexusFrameCapacity(value) => self.memory.configuration.nexus_frame_capacity_option = Some(NexusFrameCapacity(*value)),
+            meta::Set::NexusTransportTimeout(value) => self.memory.configuration.nexus_transport_timeout_option = Some(NexusTransportTimeout(*value)),
             _ if setting_owner(&set) == meta::Keeper::Translator => {
                 let name = setting_address(&set);
-                self.memory.configuration.translator_sets.retain(|current| setting_address(current) != name);
-                self.memory.configuration.translator_sets.push(set.clone());
+                self.memory.configuration.translator_sets.0.retain(|current| setting_address(current) != name);
+                self.memory.configuration.translator_sets.0.push(set.clone());
             }
             _ => unreachable!("all Nexus-owned settings are handled above"),
         }
-        self.memory.configuration.revision.0 = next_revision;
+        self.memory.configuration.configuration_revision.0 = next_revision;
         if self.persist().is_err() {
             self.memory.configuration = previous;
             return meta::Output::ConfigureRefused(meta::ConfigurationRefusal::Unavailable);
@@ -2916,7 +2864,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         meta::Output::Configured(meta::ConfiguredState {
             set,
             keeper,
-            configuration_revision: self.memory.configuration.revision,
+            configuration_revision: self.memory.configuration.configuration_revision,
             readiness: self.memory.configuration.readiness(),
         })
     }
@@ -2940,8 +2888,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .memory
             .workspaces
             .iter()
-            .filter(|record| record.pending.is_some())
-            .map(|record| record.request.workspace.clone())
+            .filter(|record| record.publication_option.is_some())
+            .map(|record| record.furnish_request.workspace.clone())
             .collect();
         workspaces
             .into_iter()
@@ -2960,8 +2908,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .iter()
             .map(|stored| {
                 (
-                    stored.snapshot.repository.clone(),
-                    stored.snapshot.source_revision.clone(),
+                    stored.source_snapshot.repository.clone(),
+                    stored.source_snapshot.source_revision.clone(),
                 )
             })
             .collect();
@@ -3070,7 +3018,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         let revision = self
             .repository(&repository)
             .expect("registered repository")
-            .snapshot
+            .source_snapshot
             .source_revision
             .clone();
         wire::Output::Registered(wire::RepositoryState {
@@ -3087,11 +3035,11 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         let previous = self.memory.clone();
         let change = self.core.observe(snapshot.clone().into()).map_err(|_| ())?;
         if let Some(stored) = self.repository_mut(&snapshot.repository) {
-            stored.snapshot = snapshot;
+            stored.source_snapshot = snapshot;
         } else {
             self.memory
                 .repositories
-                .push(StoredRepository { owner, snapshot });
+                .push(Source { owner, source_snapshot: snapshot });
         }
         self.sort();
         if self.persist().is_err() {
@@ -3111,7 +3059,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
         if self
             .workspace(&request.workspace)
-            .is_some_and(|stored| stored.pending.is_some())
+            .is_some_and(|stored| stored.publication_option.is_some())
         {
             return wire::Output::Refused(wire::Refusal::NotReady);
         }
@@ -3132,11 +3080,11 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             }
         }
         let previous = self.memory.clone();
-        let revision = self.memory.configuration.revision;
+        let revision = self.memory.configuration.configuration_revision;
         let Some(layout) = self.memory.configuration.layout_for(&request.harness) else { return wire::Output::Refused(wire::Refusal::NotReady) };
-        let placement_defaults = self.memory.configuration.placements.clone();
+        let placement_defaults = self.memory.configuration.placement_default_vector.clone();
         let defaults = self.memory.configuration.placement_defaults();
-        let retention = self.memory.configuration.retention.clone();
+        let retention = self.memory.configuration.retention_policy.clone();
         let plan = match self.core.prepare_furnish_with_defaults(request.clone(), &defaults) {
             Ok(plan) => plan,
             Err(error) => return wire::Output::Refused(resolve_refusal(error)),
@@ -3155,24 +3103,24 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         };
         if let Some(stored) = self.workspace_mut(&request.workspace) {
             stored.owner = owner;
-            stored.request = request.clone();
+            stored.furnish_request = request.clone();
             stored.configuration_revision = revision;
             stored.layout = layout;
-            stored.placement_defaults = placement_defaults;
-            stored.retention = retention;
-            stored.pending = Some(publication.clone());
+            stored.placement_default_vector = placement_defaults;
+            stored.retention_policy = retention;
+            stored.publication_option = Some(publication.clone());
         } else {
-            self.memory.workspaces.push(StoredWorkspace {
+            self.memory.workspaces.push(WorkspaceState {
                 owner,
-                request: request.clone(),
+                furnish_request: request.clone(),
                 configuration_revision: revision,
                 layout,
-                placement_defaults,
-                retention,
-                successful: None,
-                successful_history: Vec::new(),
-                successful_basis: Vec::new(),
-                pending: Some(publication.clone()),
+                placement_default_vector: placement_defaults,
+                retention_policy: retention,
+                furnished_workspace_option: None,
+                successful_generation_vector: Vec::new(),
+                repository_state_vector: Vec::new(),
+                publication_option: Some(publication.clone()),
             });
         }
         self.sort();
@@ -3199,19 +3147,19 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 let before = self.workspace(&state.workspace).cloned();
                 let owner = before.as_ref().map(|stored| stored.owner.clone());
                 if let Some(stored) = self.workspace_mut(&state.workspace) {
-                    if let Some(previous) = stored.successful.take() {
-                        stored.successful_history.push(SuccessfulGeneration {
+                    if let Some(previous) = stored.furnished_workspace_option.take() {
+                        stored.successful_generation_vector.push(SuccessfulGeneration {
                             generation_id: previous.generation_id,
                             publication_revision: previous.publication_revision,
                         });
                     }
-                    stored.successful = Some(furnished.clone());
-                    stored.successful_basis = stored
-                        .pending
+                    stored.furnished_workspace_option = Some(furnished.clone());
+                    stored.repository_state_vector = stored
+                        .publication_option
                         .as_ref()
                         .map(|pending| pending.repository_states.0.clone())
                         .unwrap_or_default();
-                    stored.pending = None;
+                    stored.publication_option = None;
                 }
                 if let Err(error) = self.persist() {
                     if let Some(before) = before {
@@ -3254,7 +3202,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     fn clean_after_success(&mut self, furnished: &wire::FurnishedWorkspace) {
         if self
             .workspace(&furnished.workspace)
-            .is_some_and(|stored| stored.pending.is_some())
+            .is_some_and(|stored| stored.publication_option.is_some())
         {
             return;
         }
@@ -3293,24 +3241,24 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         let Some(stored) = self.workspace(workspace) else {
             return Vec::new();
         };
-        let keep = match self.memory.configuration.retention {
+        let keep = match self.memory.configuration.retention_policy {
             meta::RetentionPolicy::KeepAll => return Vec::new(),
             meta::RetentionPolicy::KeepPrevious(ref value) => value.0.max(1) as usize,
         };
-        let total = stored.successful_history.len() + usize::from(stored.successful.is_some());
+        let total = stored.successful_generation_vector.len() + usize::from(stored.furnished_workspace_option.is_some());
         let removable = total.saturating_sub(keep);
         let protected: Vec<_> = self
             .memory
             .workspaces
             .iter()
-            .filter_map(|record| record.pending.as_ref())
+            .filter_map(|record| record.publication_option.as_ref())
             .map(|pending| emission::PublicationIdentity {
                 generation_id: pending.generation_id.clone(),
                 publication_revision: pending.intended_publication.0,
             })
             .collect();
         stored
-            .successful_history
+            .successful_generation_vector
             .iter()
             .take(removable)
             .filter(|generation| !protected.contains(&emission::PublicationIdentity {
@@ -3343,7 +3291,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 let previous = self.memory.clone();
                 if let Some(stored) = self.workspace_mut(&maintenance.workspace) {
                     stored
-                        .successful_history
+                        .successful_generation_vector
                         .retain(|generation| generation.generation_id != maintenance.generation_id
                             || generation.publication_revision != maintenance.publication_revision);
                 }
@@ -3375,8 +3323,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             emission::InspectionRequest {
                 workspace: workspace.clone(),
                 publication_identity: emission::PublicationIdentity {
-                    generation_id: stored.pending.as_ref()?.generation_id.clone(),
-                    publication_revision: stored.pending.as_ref()?.intended_publication.0,
+                    generation_id: stored.publication_option.as_ref()?.generation_id.clone(),
+                    publication_revision: stored.publication_option.as_ref()?.intended_publication.0,
                 },
                 layout: stored.layout.clone(),
             },
@@ -3387,19 +3335,19 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                     Ok(RecoveryOutcome::Finalized(furnished)) => {
                         let previous = self.memory.clone();
                         if let Some(record) = self.workspace_mut(workspace) {
-                            if let Some(previous) = record.successful.take() {
-                                record.successful_history.push(SuccessfulGeneration {
+                            if let Some(previous) = record.furnished_workspace_option.take() {
+                                record.successful_generation_vector.push(SuccessfulGeneration {
                                     generation_id: previous.generation_id,
                                     publication_revision: previous.publication_revision,
                                 });
                             }
-                            record.successful = Some(furnished.clone());
-                            record.successful_basis = record
-                                .pending
+                            record.furnished_workspace_option = Some(furnished.clone());
+                            record.repository_state_vector = record
+                                .publication_option
                                 .as_ref()
                                 .map(|pending| pending.repository_states.0.clone())
                                 .unwrap_or_default();
-                            record.pending = None;
+                            record.publication_option = None;
                         }
                         if self.persist().is_err() {
                             self.memory = previous;
@@ -3423,7 +3371,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                         Some(wire::Output::Furnished(furnished))
                     }
                     Ok(RecoveryOutcome::Retry) => {
-                        stored.pending.map(|pending| self.publish(pending))
+                        stored.publication_option.map(|pending| self.publish(pending))
                     }
                     Err(_) => Some(wire::Output::Refused(file_refusal(workspace.clone()))),
                 }
@@ -3452,7 +3400,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             }
         };
         if let Some(stored) = self.repository_mut(&repository) {
-            stored.snapshot = snapshot;
+            stored.source_snapshot = snapshot;
         }
         if self.persist().is_err() {
             self.memory = previous;
@@ -3481,7 +3429,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .memory
             .repositories
             .iter()
-            .filter(|stored| stored.snapshot.repository == repository)
+            .filter(|stored| stored.source_snapshot.repository == repository)
             .map(|stored| stored.owner.clone())
             .collect();
         for (owner, _) in &refurnished {
@@ -3513,7 +3461,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 continue;
             };
             let owner = stored.owner.clone();
-            match self.furnish(owner.clone(), translator::Caller { user_id: translator::UserId(0), process_id: translator::ProcessId(0) }, stored.request) {
+            match self.furnish(owner.clone(), translator::Caller { user_id: translator::UserId(0), process_id: translator::ProcessId(0) }, stored.furnish_request) {
                 wire::Output::Furnished(_) => refurnished.push((owner, workspace)),
                 wire::Output::Refused(refusal) => {
                     self.event(owner, Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure {
@@ -3528,7 +3476,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     }
 
     pub fn subscribe(&mut self, owner: wire::Owner) -> Result<Subscription, wire::Refusal> {
-        let capacity = self.memory.configuration.subscriber_capacity.unwrap_or(0);
+        let capacity = self.memory.configuration.subscriber_capacity_option.map_or(0, |capacity| capacity.0);
         if self.subscribers.len() as i64 >= capacity {
             return Err(wire::Refusal::SubscriberCapacityReached(capacity));
         }
@@ -3563,7 +3511,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .workspaces
             .iter()
             .filter(|workspace| same_owner(&workspace.owner, owner))
-            .filter_map(|workspace| workspace.successful.clone())
+            .filter_map(|workspace| workspace.furnished_workspace_option.clone())
             .collect();
         furnished.sort_by_key(|value| value.workspace.0 .0.clone());
         furnished
@@ -3593,8 +3541,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .memory
             .workspaces
             .iter()
-            .filter(|record| record.pending.is_some())
-            .map(|record| record.request.workspace.clone())
+            .filter(|record| record.publication_option.is_some())
+            .map(|record| record.furnish_request.workspace.clone())
             .collect();
         for workspace in workspaces {
             let owner = self.workspace(&workspace).map(|record| record.owner.clone());
@@ -3626,8 +3574,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             .memory
             .workspaces
             .iter()
-            .filter(|record| record.pending.is_none())
-            .filter_map(|record| record.successful.clone())
+            .filter(|record| record.publication_option.is_none())
+            .filter_map(|record| record.furnished_workspace_option.clone())
             .collect();
         for workspace in furnished {
             self.clean_after_success(&workspace);
@@ -3637,7 +3585,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     fn retry_cleanup_workspace(&mut self, workspace: &wire::Workspace) {
         if self
             .workspace(workspace)
-            .is_some_and(|record| record.pending.is_some())
+            .is_some_and(|record| record.publication_option.is_some())
         {
             return;
         }
@@ -3673,7 +3621,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     }
 
     pub fn direct_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
-        peer_owner(&self.memory.configuration.ordinary_peers, caller)
+        peer_owner(&self.memory.configuration.ordinary_peers.0, caller)
     }
 
     pub fn login_owner(&self, caller: &translator::Caller) -> Option<wire::Owner> {
@@ -3684,44 +3632,44 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
     fn owner_allowed(&self, owner: &wire::Owner) -> bool {
         match owner {
             wire::Owner::Login(_) => owner == &self.memory.owner,
-            wire::Owner::Peer(peer_id) => self.memory.configuration.ordinary_peers.0.iter().any(|peer| &peer.peer_id == peer_id),
+            wire::Owner::Peer(peer_id) => self.memory.configuration.ordinary_peers.0 .0.iter().any(|peer| &peer.peer_id == peer_id),
         }
     }
 
-    fn repository(&self, repository: &wire::Repository) -> Option<&StoredRepository> {
+    fn repository(&self, repository: &wire::Repository) -> Option<&Source> {
         self.memory
             .repositories
             .iter()
-            .find(|stored| &stored.snapshot.repository == repository)
+            .find(|stored| &stored.source_snapshot.repository == repository)
     }
 
-    fn repository_mut(&mut self, repository: &wire::Repository) -> Option<&mut StoredRepository> {
+    fn repository_mut(&mut self, repository: &wire::Repository) -> Option<&mut Source> {
         self.memory
             .repositories
             .iter_mut()
-            .find(|stored| &stored.snapshot.repository == repository)
+            .find(|stored| &stored.source_snapshot.repository == repository)
     }
 
-    fn workspace(&self, workspace: &wire::Workspace) -> Option<&StoredWorkspace> {
+    fn workspace(&self, workspace: &wire::Workspace) -> Option<&WorkspaceState> {
         self.memory
             .workspaces
             .iter()
-            .find(|stored| &stored.request.workspace == workspace)
+            .find(|stored| &stored.furnish_request.workspace == workspace)
     }
 
-    fn workspace_mut(&mut self, workspace: &wire::Workspace) -> Option<&mut StoredWorkspace> {
+    fn workspace_mut(&mut self, workspace: &wire::Workspace) -> Option<&mut WorkspaceState> {
         self.memory
             .workspaces
             .iter_mut()
-            .find(|stored| &stored.request.workspace == workspace)
+            .find(|stored| &stored.furnish_request.workspace == workspace)
     }
 
     fn sort(&mut self) {
         self.memory
             .repositories
-            .sort_by_key(|value| value.snapshot.repository.0 .0.clone());
+            .sort_by_key(|value| value.source_snapshot.repository.0 .0.clone());
         self.memory
             .workspaces
-            .sort_by_key(|value| value.request.workspace.0 .0.clone());
+            .sort_by_key(|value| value.furnish_request.workspace.0 .0.clone());
     }
 }

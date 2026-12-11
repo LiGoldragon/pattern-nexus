@@ -13,7 +13,7 @@
 
 use crate::watch::{RepositoryWatch, Watching};
 use crate::{
-    Daemon, DaemonBootstrap, EmissionPort, Event, FileMemory, Frame, PublicCall, Subscription,
+    BeliefMatrix, Daemon, DaemonBootstrap, EmissionPort, Event, Frame, PublicCall, Subscription,
 };
 use belief_nexus_wire::{meta_call, public_call, BeliefNexus, ValidAdmission};
 use emission_belief_nexus as emission;
@@ -152,7 +152,7 @@ impl TransportBounded for Transport {
 /// place, so its worker is handed back to the runtime meanwhile.
 #[derive(kameo::Actor)]
 pub struct Belief {
-    daemon: Daemon<SocketEmission, FileMemory>,
+    daemon: Daemon<SocketEmission, BeliefMatrix>,
     watch: Arc<RepositoryWatch>,
 }
 

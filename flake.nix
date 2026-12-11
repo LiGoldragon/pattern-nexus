@@ -3,9 +3,11 @@
 
   inputs = {
     base.url = "github:LiGoldragon/build-base";
-    # The generator that regenerates the committed emission for its check.
+    # The generator that regenerates the committed generations for their checks:
+    # 32.2.2, the last that reads these files' import syntax and the first with
+    # the Matrix root.
     ethos-zero = {
-      url = "github:LiGoldragon/ethos-zero";
+      url = "github:LiGoldragon/ethos-zero/ba3825763f6987f414cc17f6550d506f095aaa63";
       inputs.base.follows = "base";
     };
   };
@@ -147,6 +149,7 @@
             public-call-generated = generated "public-call" ./crates/wire/ethos/public-call.ethos ./crates/wire/src/generated/public_call.rs;
             meta-call-generated = generated "meta-call" ./crates/wire/ethos/meta-call.ethos ./crates/wire/src/generated/meta_call.rs;
             translator-generated = generated "translator" ./crates/translator/ethos/translator.ethos ./crates/translator/src/generated/translator.rs;
+            matrix-generated = generated "matrix" ./crates/daemon/ethos/matrix.ethos ./crates/daemon/src/matrix.rs;
           };
       };
     in

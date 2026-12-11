@@ -1,5 +1,23 @@
 # Upgrades
 
+## 1.3.0 to 1.4.0 — the Matrix is a matrix-engine store
+
+The Nexus keeps its Matrix through matrix-engine (5cae50a, 0.20.1) in
+`belief.matrix` under State, no longer as one whole-image rkyv file. Its
+records are declared by the Matrix root `crates/daemon/ethos/matrix.ethos`
+and generated into `crates/daemon/src/matrix.rs`: one `Source` per
+registered source (its owner and the modules it holds), one
+`WorkspaceState` per workspace, and the one `NexusState` (owner,
+configuration, cleanups owed, next event). A change writes only the records
+it changed, in one atomic commit. The flake's ethos-zero moves to 32.2.2,
+which reads the other generations unchanged and has the Matrix root; the
+`matrix-generated` check proves the committed generation.
+
+The old store was never deployed, so none is upgraded: a whole-image
+`belief.matrix` met at the path is refused by the engine as unopenable,
+never overwritten. The rename of a legacy `belief.sema` file is gone with
+the format it carried.
+
 ## 1.2.0 to 1.3.0 — the repositories are watched; the configuration is read back
 
 The Nexus no longer polls. Each registered repository is watched through
