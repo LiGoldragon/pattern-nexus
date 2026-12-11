@@ -1,15 +1,14 @@
-//! Restoring and doing one emission attempt under the translator settings its
-//! wire value carries.
+//! Restoring and doing one emission attempt with the Git its wire value
+//! carries.
 
-use crate::configuration::TranslatorConfiguration;
 use crate::generated::ConfigurationFault;
 use emission_belief_nexus as emission;
 use emission_belief_nexus::{Executing as _, FileEmission};
 use signal::{Restorable as _, Signal};
 use translator_serving::{EmissionRestoring, TranslatorError};
 
-/// An emission attempt whose wire snapshot was coherent and whose configured
-/// executor was constructed before the attempt can be done.
+/// An emission attempt whose revision is not negative and whose executor,
+/// the Git it carries, was constructed before the attempt can be done.
 pub struct RestoredEmissionAttempt {
     configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
     emission: emission::Emission,
@@ -29,17 +28,11 @@ impl TryFrom<emission::EmissionAttempt> for RestoredEmissionAttempt {
     type Error = ConfigurationFault;
 
     fn try_from(attempt: emission::EmissionAttempt) -> Result<Self, Self::Error> {
-        let configuration = TranslatorConfiguration::try_from(&attempt.translator_configuration)?;
-        if attempt.translator_configuration.configuration_revision != attempt.configuration_revision {
-            return Err(ConfigurationFault(
-                "emission attempt revision does not match its snapshot".into(),
-            ));
+        if attempt.configuration_revision.0 < 0 {
+            return Err(ConfigurationFault("negative configuration revision".into()));
         }
-        let git = configuration.git_executable.ok_or_else(|| {
-            ConfigurationFault("emission attempt is awaiting Git executable".into())
-        })?;
-        let executor =
-            FileEmission::try_from(std::path::PathBuf::from(&git.0)).map_err(ConfigurationFault)?;
+        let executor = FileEmission::try_from(std::path::PathBuf::from(&attempt.git_executable.0 .0))
+            .map_err(ConfigurationFault)?;
         Ok(Self {
             configuration_revision: attempt.configuration_revision,
             emission: attempt.emission,
@@ -66,7 +59,6 @@ impl Attempting for RestoredEmissionAttempt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configuration::snapshot_for_test;
     use meta_signal_belief_nexus as meta;
     use signal::{ByteViewable as _, Signalizable as _};
     use signal_belief_nexus as public;
@@ -84,14 +76,17 @@ mod tests {
         )))
     }
 
+    fn attempt(revision: i64, git: &str) -> emission::EmissionAttempt {
+        emission::EmissionAttempt {
+            configuration_revision: meta::ConfigurationRevision(revision),
+            git_executable: emission::GitExecutable(public::ExecutablePath(git.into())),
+            emission: missing_repository(),
+        }
+    }
+
     #[test]
     fn emission_outcome_carries_the_attempt_revision() {
-        let attempt = emission::EmissionAttempt {
-            configuration_revision: meta::ConfigurationRevision(7),
-            translator_configuration: snapshot_for_test(7),
-            emission: missing_repository(),
-        };
-        let outcome = restored(&attempt).unwrap().attempted();
+        let outcome = restored(&attempt(7, "git")).unwrap().attempted();
         assert_eq!(
             outcome.configuration_revision,
             meta::ConfigurationRevision(7)
@@ -103,12 +98,13 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_whose_settings_are_not_its_revision_is_not_restored_or_executed() {
-        let attempt = emission::EmissionAttempt {
-            configuration_revision: meta::ConfigurationRevision(8),
-            translator_configuration: snapshot_for_test(7),
-            emission: missing_repository(),
-        };
-        assert!(restored(&attempt).is_err());
+    fn an_attempt_that_names_no_git_is_not_restored_or_executed() {
+        assert!(restored(&attempt(7, "")).is_err());
+    }
+
+    #[test]
+    fn an_attempt_at_a_negative_revision_is_not_restored_or_executed() {
+        assert!(restored(&attempt(-1, "git")).is_err());
+        assert!(restored(&attempt(0, "git")).is_ok());
     }
 }

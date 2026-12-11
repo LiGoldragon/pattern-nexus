@@ -12,7 +12,7 @@ use belief_nexus_core::{
 pub use belief_nexus_wire::meta_call::Call_Data as MetaCall;
 pub use belief_nexus_wire::public_call::Call_Data as PublicCall;
 use belief_nexus_wire::meta_call;
-use belief_nexus_wire::{Addressing, PlaceNaming, Setting, TranslatorLacking};
+use belief_nexus_wire::{Addressing, PlaceNaming, Setting};
 use nexus_serving::NexusBootstrap;
 use bootstrap::RunningUser;
 use carried::EffectEmitting;
@@ -26,13 +26,14 @@ pub mod bootstrap;
 pub mod carried;
 #[path = "matrix.rs"]
 mod matrix;
+mod predecessor;
 pub mod server;
 pub mod store;
 pub mod watch;
 
 pub use matrix::{
-    CleanupMaintenance, Configuration, EventSequence, MetaPeers, NexusFrameCapacity, NexusState, NexusTransportTimeout,
-    OrdinaryPeers, Source, SubscriberCapacity, SuccessfulGeneration, TranslatorSets, WorkspaceState,
+    CleanupMaintenance, Configuration, EventSequence, MetaPeers, NexusState, OrdinaryPeers, Source,
+    SubscriberCapacity, SuccessfulGeneration, WorkspaceState,
 };
 pub use store::{BeliefMatrix, MatrixOpening};
 
@@ -473,18 +474,7 @@ mod tests {
                     meta::PlacementDefault { kind: wire::Kind::Role, placement: wire::Placement::Skills },
                 ],
                 retention_policy: meta::RetentionPolicy::KeepAll,
-                nexus_frame_capacity_option: Some(NexusFrameCapacity(meta::ByteLimit(1_000_000))),
-                nexus_transport_timeout_option: Some(NexusTransportTimeout(meta::Timeout(100))),
-                translator_sets: TranslatorSets(vec![
-                    meta::Set::NexusSocket(meta::SocketPath("ordinary".into())),
-                    meta::Set::MetaNexusSocket(meta::SocketPath("meta".into())),
-                    meta::Set::CallTimeout(meta::Timeout(100)),
-                    meta::Set::OutputLimit(meta::ByteLimit(1_000_000)),
-                    meta::Set::TextBudget(meta::Budget { node_limit: meta::NodeLimit(1000), depth_limit: meta::DepthLimit(100) }),
-                    meta::Set::TranslatorFrameCapacity(meta::ByteLimit(1_000_000)),
-                    meta::Set::TranslatorTransportTimeout(meta::Timeout(100)),
-                    meta::Set::GitExecutable(wire::ExecutablePath("git".into())),
-                ]),
+                git_executable_option: Some(emission::GitExecutable(wire::ExecutablePath("git".into()))),
             },
             repositories: Vec::new(),
             workspaces: Vec::new(),
@@ -2764,9 +2754,7 @@ impl Default for Configuration {
             harness_layout_vector: Vec::new(),
             placement_default_vector: Vec::new(),
             retention_policy: meta::RetentionPolicy::KeepAll,
-            nexus_frame_capacity_option: None,
-            nexus_transport_timeout_option: None,
-            translator_sets: TranslatorSets(Vec::new()),
+            git_executable_option: None,
         }
     }
 }
@@ -2823,20 +2811,8 @@ impl Configuring for Configuration {
             meta::Set::GenerationRetention(value) => {
                 self.retention_policy = value.clone()
             }
-            meta::Set::NexusFrameCapacity(value) => self.nexus_frame_capacity_option = Some(NexusFrameCapacity(*value)),
-            meta::Set::NexusTransportTimeout(value) => self.nexus_transport_timeout_option = Some(NexusTransportTimeout(*value)),
-            meta::Set::NexusSocket(_)
-            | meta::Set::MetaNexusSocket(_)
-            | meta::Set::CallTimeout(_)
-            | meta::Set::OutputLimit(_)
-            | meta::Set::TextBudget(_)
-            | meta::Set::TranslatorFrameCapacity(_)
-            | meta::Set::TranslatorTransportTimeout(_)
-            | meta::Set::GitExecutable(_) => {
-                // The settings an emission carries, kept together as the translator's sets.
-                let name = set.address();
-                self.translator_sets.0.retain(|current| current.address() != name);
-                self.translator_sets.0.push(set.clone());
+            meta::Set::GitExecutable(value) => {
+                self.git_executable_option = Some(emission::GitExecutable(value.clone()))
             }
         }
         self.configuration_revision.0 = next_revision;
@@ -2846,18 +2822,14 @@ impl Configuring for Configuration {
 
 /// A configuration taking the deployment a place starts with.
 trait Deploying {
-    /// Applies each set of the deployment, then the Nexus's own two sockets, each at the next
-    /// revision. A set the configuration refuses is reported and passed over.
-    fn deploy(&mut self, deployment: &Deployment, paths: &server::SocketPaths);
+    /// Applies each set of the deployment, each at the next revision. A set the configuration
+    /// refuses is reported and passed over.
+    fn deploy(&mut self, deployment: &Deployment);
 }
 
 impl Deploying for Configuration {
-    fn deploy(&mut self, deployment: &Deployment, paths: &server::SocketPaths) {
-        let sockets = [
-            meta::Set::NexusSocket(meta::SocketPath(paths.public.to_string_lossy().into_owned())),
-            meta::Set::MetaNexusSocket(meta::SocketPath(paths.meta.to_string_lossy().into_owned())),
-        ];
-        for set in deployment.0.iter().chain(sockets.iter()) {
+    fn deploy(&mut self, deployment: &Deployment) {
+        for set in &deployment.0 {
             if let Err(refusal) = self.apply(set) {
                 eprintln!("Belief Nexus deployment: {set:?} refused: {refusal:?}");
             }
@@ -2867,11 +2839,8 @@ impl Deploying for Configuration {
 
 /// A configuration that says which settings it still lacks.
 trait ReadinessReporting {
-    /// The settings not yet set, the Nexus's own first and then the translator's.
+    /// The settings not yet set, in their declared order.
     fn missing(&self) -> Vec<meta::SettingName>;
-
-    /// The settings the translator needs that are not yet set.
-    fn translator_missing(&self) -> Vec<meta::SettingName>;
 
     /// Ready, or awaiting what is missing.
     fn readiness(&self) -> meta::Readiness;
@@ -2889,14 +2858,10 @@ impl ReadinessReporting for Configuration {
         if self.meta_peers_option.is_none() {
             missing.push(meta::SettingName::MetaPeers);
         }
-        if self.nexus_frame_capacity_option.is_none() { missing.push(meta::SettingName::NexusFrameCapacity); }
-        if self.nexus_transport_timeout_option.is_none() { missing.push(meta::SettingName::NexusTransportTimeout); }
-        missing.extend(self.translator_missing());
+        if self.git_executable_option.is_none() {
+            missing.push(meta::SettingName::GitExecutable);
+        }
         missing
-    }
-
-    fn translator_missing(&self) -> Vec<meta::SettingName> {
-        self.translator_sets.0.translator_missing()
     }
 
     fn readiness(&self) -> meta::Readiness {
@@ -2913,26 +2878,14 @@ impl ReadinessReporting for Configuration {
     }
 }
 
-/// A configuration described to the translator and to the meta caller.
+/// A configuration described to the meta caller.
 trait ConfigurationReporting {
-    /// The settings an emission carries, with the revision and readiness they make.
-    fn translator_configuration(&self) -> meta::TranslatorConfiguration;
-
     /// Every value set, each as the Set that sets it, with the revision and
     /// readiness they make.
     fn current(&self) -> meta::CurrentConfiguration;
 }
 
 impl ConfigurationReporting for Configuration {
-    fn translator_configuration(&self) -> meta::TranslatorConfiguration {
-        let missing = self.translator_missing();
-        meta::TranslatorConfiguration {
-            configuration_revision: self.configuration_revision,
-            set_vector: self.translator_sets.0.clone(),
-            readiness: if missing.is_empty() { meta::Readiness::Ready } else { meta::Readiness::Awaiting(missing.unkeyed_addresses()) },
-        }
-    }
-
     fn current(&self) -> meta::CurrentConfiguration {
         let mut sets: Vec<meta::Set> = Vec::new();
         sets.extend(self.subscriber_capacity_option.map(|capacity| meta::Set::SubscriberCapacity(capacity.0)));
@@ -2941,9 +2894,7 @@ impl ConfigurationReporting for Configuration {
         sets.extend(self.harness_layout_vector.iter().cloned().map(meta::Set::HarnessLayout));
         sets.extend(self.placement_default_vector.iter().cloned().map(meta::Set::PlacementDefault));
         sets.push(meta::Set::GenerationRetention(self.retention_policy.clone()));
-        sets.extend(self.nexus_frame_capacity_option.as_ref().map(|capacity| meta::Set::NexusFrameCapacity(capacity.0)));
-        sets.extend(self.nexus_transport_timeout_option.as_ref().map(|timeout| meta::Set::NexusTransportTimeout(timeout.0)));
-        sets.extend(self.translator_sets.0.iter().cloned());
+        sets.extend(self.git_executable_option.clone().map(|git| meta::Set::GitExecutable(git.0)));
         meta::CurrentConfiguration {
             configuration_revision: self.configuration_revision,
             set_vector: sets,
@@ -3065,10 +3016,7 @@ impl<E: EmissionPort, M: MemoryStore> Starting for Daemon<E, M> {
             return Err(BootstrapError::CorruptState);
         }
         if loaded.is_none() {
-            memory.configuration.deploy(
-                &bootstrap.deployment.deployment()?,
-                &server::SocketPaths::from(&bootstrap.nexus.place),
-            );
+            memory.configuration.deploy(&bootstrap.deployment.deployment()?);
             store.store(&memory).map_err(BootstrapError::Memory)?;
         }
         let core = memory.rebuild_core().map_err(|_| BootstrapError::CorruptState)?;
@@ -3100,7 +3048,7 @@ pub trait Answering {
     /// Answers one meta call: observes the configuration, or applies one setting under the revision the caller expects.
     fn configure(&mut self, call: MetaCall) -> meta::Output;
 
-    /// Answers one meta exchange: a call, or the restoring of the translator configuration.
+    /// Answers the one call on a meta connection.
     fn meta_transport(&mut self, input: meta_call::Input) -> meta_call::Output;
 
     /// The repositories registered, each watched for its main moving.

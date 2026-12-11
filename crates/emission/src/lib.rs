@@ -15,7 +15,7 @@ extern crate alloc;
 )]
 pub struct EmissionAttempt {
     pub configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
-    pub translator_configuration: meta_signal_belief_nexus::TranslatorConfiguration,
+    pub git_executable: GitExecutable,
     pub emission: Emission,
 }
 #[rustfmt::skip]
@@ -28,6 +28,13 @@ pub struct EmissionAttemptOutcome {
     pub configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
     pub outcome: Outcome,
 }
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
+pub struct GitExecutable(pub signal_belief_nexus::ExecutablePath);
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(

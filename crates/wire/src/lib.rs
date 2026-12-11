@@ -79,15 +79,6 @@ impl Setting for meta::Set {
             meta::Set::HarnessLayout(_) => meta::SettingName::HarnessLayouts,
             meta::Set::PlacementDefault(_) => meta::SettingName::PlacementDefaults,
             meta::Set::GenerationRetention(_) => meta::SettingName::GenerationRetention,
-            meta::Set::NexusFrameCapacity(_) => meta::SettingName::NexusFrameCapacity,
-            meta::Set::NexusTransportTimeout(_) => meta::SettingName::NexusTransportTimeout,
-            meta::Set::NexusSocket(_) => meta::SettingName::NexusSocket,
-            meta::Set::MetaNexusSocket(_) => meta::SettingName::MetaNexusSocket,
-            meta::Set::CallTimeout(_) => meta::SettingName::CallTimeout,
-            meta::Set::OutputLimit(_) => meta::SettingName::OutputLimit,
-            meta::Set::TextBudget(_) => meta::SettingName::TextBudget,
-            meta::Set::TranslatorFrameCapacity(_) => meta::SettingName::TranslatorFrameCapacity,
-            meta::Set::TranslatorTransportTimeout(_) => meta::SettingName::TranslatorTransportTimeout,
             meta::Set::GitExecutable(_) => meta::SettingName::GitExecutable,
         }
     }
@@ -112,31 +103,6 @@ impl Addressing for Vec<meta::SettingName> {
     fn unkeyed_addresses(self) -> Vec<meta::SettingAddress> {
         self.into_iter()
             .map(|setting_name| meta::SettingAddress { setting_name, setting_key_option: None })
-            .collect()
-    }
-}
-
-/// Sets read for the settings the translator needs before it is ready.
-pub trait TranslatorLacking {
-    /// The translator settings that none of these sets gives, in their declared order.
-    fn translator_missing(&self) -> Vec<meta::SettingName>;
-}
-
-impl TranslatorLacking for [meta::Set] {
-    fn translator_missing(&self) -> Vec<meta::SettingName> {
-        let required = [
-            meta::SettingName::NexusSocket,
-            meta::SettingName::MetaNexusSocket,
-            meta::SettingName::CallTimeout,
-            meta::SettingName::OutputLimit,
-            meta::SettingName::TextBudget,
-            meta::SettingName::TranslatorFrameCapacity,
-            meta::SettingName::TranslatorTransportTimeout,
-            meta::SettingName::GitExecutable,
-        ];
-        required
-            .into_iter()
-            .filter(|name| !self.iter().any(|set| set.name() == *name))
             .collect()
     }
 }

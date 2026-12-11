@@ -226,7 +226,7 @@ fn layout(settings: &str, instructions_setting: &str, instructions: &str, skills
     }
 }
 
-/// Every setting a ready Nexus needs but the two sockets it sets itself, its ordinary peers as given.
+/// Every setting a ready Nexus needs, its ordinary peers as given.
 fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
     let caller = own_caller();
     let identity = translator::PeerBinding {
@@ -255,16 +255,6 @@ fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
             kind: wire::Kind::Knowledge,
             placement: wire::Placement::Skills,
         }),
-        meta::Set::NexusFrameCapacity(meta::ByteLimit(1_000_000)),
-        meta::Set::NexusTransportTimeout(meta::Timeout(1_000)),
-        meta::Set::CallTimeout(meta::Timeout(1_000)),
-        meta::Set::OutputLimit(meta::ByteLimit(1_000_000)),
-        meta::Set::TextBudget(meta::Budget {
-            node_limit: meta::NodeLimit(10_000),
-            depth_limit: meta::DepthLimit(100),
-        }),
-        meta::Set::TranslatorFrameCapacity(meta::ByteLimit(1_000_000)),
-        meta::Set::TranslatorTransportTimeout(meta::Timeout(1_000)),
         meta::Set::GitExecutable(wire::ExecutablePath("git".into())),
     ]
     .into_iter()
@@ -419,12 +409,10 @@ fn every_exchange_is_answered_on_its_own_connection_and_the_configuration_is_obs
     assert!(matches!(stale, meta::Output::ConfigureRefused(meta::ConfigurationRefusal::StaleRevision(_))), "{stale:?}");
     let current = observe(&paths.meta);
     assert_eq!(current.readiness, meta::Readiness::Ready);
-    for own in [
-        meta::Set::NexusSocket(meta::SocketPath(paths.public.to_string_lossy().into_owned())),
-        meta::Set::MetaNexusSocket(meta::SocketPath(paths.meta.to_string_lossy().into_owned())),
-    ] {
-        assert!(current.set_vector.contains(&own), "the Nexus holds its own socket {own:?}: {current:?}");
-    }
+    assert!(
+        current.set_vector.contains(&meta::Set::GitExecutable(wire::ExecutablePath("git".into()))),
+        "the Git an emission carries is observed: {current:?}"
+    );
 
     // Two exchanges, each on its own connection, are each answered.
     let call = |query| public_call::Input::Call(public_call::Call_Data { caller: own_caller(), query });

@@ -1,5 +1,39 @@
 # Upgrades
 
+## 1.4.5 to 1.5.0 — the nine dead settings leave; the store is upgraded on open
+
+The pair takes meta-signal-belief-nexus 1.5.0. The nine settings that chose
+nothing leave the configuration: NexusFrameCapacity, NexusTransportTimeout,
+NexusSocket, MetaNexusSocket, CallTimeout, OutputLimit, TextBudget,
+TranslatorFrameCapacity and TranslatorTransportTimeout. Readiness no longer
+waits for them. A fresh Nexus no longer sets its own two sockets, so it starts
+at revision 0, and the deployment holds eleven settings. The first Configure
+of a deployed place is answered at revision 12. An emission attempt carries the
+Git executable alone, `EmissionAttempt.{ ConfigurationRevision GitExecutable
+Emission }`, where it carried the whole `TranslatorConfiguration`. The
+translator refuses an attempt at a negative revision, as 1.4.5 did, and one
+that names no Git; otherwise it runs the Git it is given. A Nexus with no Git
+set submits no emission.
+
+The Matrix format moves for the Nexus record alone. Its configuration holds
+`Option<GitExecutable>` in place of the two frame options and the translator's
+sets. The `belief-nexus` family's definition moves to version 2, schema
+`belief-nexus-2`, under the same table and the same kernel schema version 1. It
+names its 1.4.x predecessor, `belief-nexus-1`. A store 1.4.x wrote is upgraded
+when it is opened, in one commit:
+
+- The owner, the configuration revision, every live setting, the cleanups owed
+  and the event sequence are kept.
+- The Git executable leaves the translator's sets and becomes the
+  configuration's own.
+- The nine retired values are dropped.
+
+The source and workspace records are not rewritten. The predecessor's types
+are frozen in `crates/daemon/src/predecessor.rs`, which reads the 1.4.0 meta
+contract's own `Set`. The engine fails closed on a stored definition its caller
+does not declare, so 1.4.x does not open an upgraded store. Upgrade the pair,
+its CLIs and its packaging together.
+
 ## 1.4.4 to 1.4.5 — Signal 13; the Nexus applies its own deployment
 
 The Belief pair moves to signal 13.0.0, nexus 0.14.0, translator 0.9.0 with

@@ -2,8 +2,8 @@ Matrix
 [ :signal_belief_nexus:[ Owner Workspace FurnishRequest FurnishedWorkspace RepositoryState
                           GenerationId PublicationRevision PeerList ]
   :meta_signal_belief_nexus:[ ConfigurationRevision Layout HarnessLayout PlacementDefault
-                               RetentionPolicy ByteLimit Timeout Set ]
-  :emission_belief_nexus:[ SourceSnapshot Publication ] ] ; imports
+                               RetentionPolicy ]
+  :emission_belief_nexus:[ SourceSnapshot Publication GitExecutable ] ] ; imports
 [ Source.{ Owner SourceSnapshot }                     ; records: a registered source, its owner and the modules it holds
   WorkspaceState.{ Owner FurnishRequest ConfigurationRevision Layout ⟦ PlacementDefault ⟧ RetentionPolicy
                    Option<FurnishedWorkspace>         ;   a workspace: what it asked, the settings it is furnished under,
@@ -17,11 +17,8 @@ Matrix
   SubscriberCapacity.Integer
   OrdinaryPeers.PeerList
   MetaPeers.PeerList
-  NexusFrameCapacity.ByteLimit
-  NexusTransportTimeout.Timeout
-  TranslatorSets.⟦ Set ⟧                               ; the translator's own settings, kept for it
   Configuration.{ ConfigurationRevision Option<SubscriberCapacity> OrdinaryPeers Option<MetaPeers>
                   ⟦ HarnessLayout ⟧ ⟦ PlacementDefault ⟧ RetentionPolicy
-                  Option<NexusFrameCapacity> Option<NexusTransportTimeout> TranslatorSets } ; every value set
+                  Option<GitExecutable> }              ; every value set
   SuccessfulGeneration.{ GenerationId PublicationRevision }
   CleanupMaintenance.{ Workspace GenerationId PublicationRevision } ] ; a superseded generation whose cleanup is owed

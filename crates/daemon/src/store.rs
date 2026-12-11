@@ -4,10 +4,12 @@
 //! atomic commit.
 
 use crate::matrix::{EventSequence, NexusState, Source, WorkspaceState};
+use crate::predecessor;
 use crate::{MemoryError, MemoryImage, MemoryStore};
 use matrix_engine::{
-    AtomicCommit, Engine, EngineOpen, EngineRecord, EngineStoredRecord, FamilyName, QueryPlan,
-    RecordKey, SchemaHash, SchemaVersion, TableDescriptor, TableName, TableReference,
+    AtomicCommit, Engine, EngineOpen, EngineRecord, EngineStoredRecord, FamilyName, MatrixDefinition,
+    MatrixUpgrades, MatrixVersion, QueryPlan, RecordKey, SchemaHash, SchemaVersion, TableDescriptor,
+    TableName, TableReference, UpgradeOutcome,
 };
 use rkyv::api::high::HighDeserializer;
 use rkyv::bytecheck::CheckBytes;
@@ -28,7 +30,11 @@ const WORKSPACES_FAMILY: &str = "belief-workspaces";
 const WORKSPACES_SCHEMA: &str = "belief-workspaces-1";
 const NEXUS_TABLE: TableName = TableName::new("belief_nexus_1");
 const NEXUS_FAMILY: &str = "belief-nexus";
-const NEXUS_SCHEMA: &str = "belief-nexus-1";
+const NEXUS_SCHEMA: &str = "belief-nexus-2";
+const NEXUS_VERSION: MatrixVersion = MatrixVersion::new(2);
+/// The Nexus record as 1.4.x stored it, upgraded on open.
+const PREDECESSOR_NEXUS_SCHEMA: &str = "belief-nexus-1";
+const PREDECESSOR_NEXUS_VERSION: MatrixVersion = MatrixVersion::new(1);
 const NEXUS_KEY: &str = "nexus";
 
 /// The archived form of a record, which the engine checks and reads back.
@@ -100,11 +106,30 @@ impl EngineRecord for NexusState {
 
 impl Kept for NexusState {
     fn descriptor() -> TableDescriptor<Self> {
-        TableDescriptor::new(
-            NEXUS_TABLE,
-            FamilyName::new(NEXUS_FAMILY),
-            SchemaHash::for_label(NEXUS_SCHEMA),
-        )
+        TableDescriptor::new(NEXUS_TABLE, FamilyName::new(NEXUS_FAMILY), Self::schema_hash())
+            .with_predecessor::<predecessor::NexusState>()
+    }
+}
+
+/// The Nexus record's current definition: its configuration holds only the live settings.
+impl MatrixDefinition for NexusState {
+    fn matrix_version() -> MatrixVersion {
+        NEXUS_VERSION
+    }
+
+    fn schema_hash() -> SchemaHash {
+        SchemaHash::for_label(NEXUS_SCHEMA)
+    }
+}
+
+/// The Nexus record's definition as 1.4.x stored it, under the same table and family.
+impl MatrixDefinition for predecessor::NexusState {
+    fn matrix_version() -> MatrixVersion {
+        PREDECESSOR_NEXUS_VERSION
+    }
+
+    fn schema_hash() -> SchemaHash {
+        SchemaHash::for_label(PREDECESSOR_NEXUS_SCHEMA)
     }
 }
 
@@ -177,9 +202,14 @@ impl MatrixOpening for BeliefMatrix {
         let workspaces = engine
             .register_table(WorkspaceState::descriptor())
             .map_err(|_| MemoryError::Unavailable)?;
-        let nexus = engine
-            .register_table(NexusState::descriptor())
-            .map_err(|_| MemoryError::Unavailable)?;
+        // A store 1.4.x wrote holds the predecessor record: it is upgraded here, in one commit,
+        // and the other two tables are left as they are.
+        let nexus = match engine.upgrade_table::<predecessor::NexusState, NexusState>(NexusState::descriptor()) {
+            UpgradeOutcome::Upgraded(receipt) => receipt.table(),
+            UpgradeOutcome::AlreadyCurrent(table) => table,
+            UpgradeOutcome::Refused(refusal) => match *refusal.reason() {},
+            UpgradeOutcome::Failed(_) => return Err(MemoryError::Unavailable),
+        };
         Ok(Self {
             engine,
             sources,
@@ -291,5 +321,100 @@ impl<'image, Record: Kept> Committing<'image, Record> for Changes<'image, Record
             }
         }
         commit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matrix::{Configuration, EventSequence, MetaPeers, OrdinaryPeers, SubscriberCapacity};
+    use meta_signal_belief_nexus as meta;
+    use meta_signal_belief_nexus_1_4 as meta_1_4;
+    use signal_belief_nexus as wire;
+
+    impl EngineRecord for predecessor::NexusState {
+        fn record_key(&self) -> RecordKey {
+            RecordKey::new(NEXUS_KEY)
+        }
+    }
+
+    fn git() -> wire::ExecutablePath {
+        wire::ExecutablePath("/example/bin/git".into())
+    }
+
+    /// A Nexus record as 1.4.x wrote it: the frame settings set, and the translator's sets
+    /// holding retired values around its Git.
+    fn predecessor_state() -> predecessor::NexusState {
+        predecessor::NexusState {
+            owner: wire::Owner::Login(translator::UserId(1000)),
+            configuration: predecessor::Configuration {
+                configuration_revision: meta::ConfigurationRevision(19),
+                subscriber_capacity_option: Some(SubscriberCapacity(64)),
+                ordinary_peers: OrdinaryPeers(wire::PeerList(Vec::new())),
+                meta_peers_option: Some(MetaPeers(wire::PeerList(Vec::new()))),
+                harness_layout_vector: Vec::new(),
+                placement_default_vector: vec![meta::PlacementDefault {
+                    kind: wire::Kind::Vision,
+                    placement: wire::Placement::Skills,
+                }],
+                retention_policy: meta::RetentionPolicy::KeepPrevious(meta::PositiveInteger(2)),
+                nexus_frame_capacity_option: Some(predecessor::NexusFrameCapacity(meta_1_4::ByteLimit(8_388_608))),
+                nexus_transport_timeout_option: Some(predecessor::NexusTransportTimeout(meta_1_4::Timeout(70_000))),
+                translator_sets: predecessor::TranslatorSets(vec![
+                    meta_1_4::Set::CallTimeout(meta_1_4::Timeout(70_000)),
+                    meta_1_4::Set::GitExecutable(git()),
+                    meta_1_4::Set::NexusSocket(meta_1_4::SocketPath("/run/example/belief.sock".into())),
+                ]),
+            },
+            cleanup_maintenance_vector: Vec::new(),
+            event_sequence: EventSequence(41),
+        }
+    }
+
+    /// Writes `state` as 1.4.x did: the three tables, the Nexus record under its first definition.
+    fn write_predecessor(path: &Path, state: predecessor::NexusState) {
+        let predecessor_descriptor = TableDescriptor::<predecessor::NexusState>::new(
+            NEXUS_TABLE,
+            FamilyName::new(NEXUS_FAMILY),
+            SchemaHash::for_label(PREDECESSOR_NEXUS_SCHEMA),
+        );
+        let mut engine = Engine::open(
+            EngineOpen::new(path, SCHEMA_VERSION)
+                .with_family(&Source::descriptor())
+                .with_family(&WorkspaceState::descriptor())
+                .with_family(&predecessor_descriptor),
+        )
+        .unwrap();
+        engine.register_table(Source::descriptor()).unwrap();
+        engine.register_table(WorkspaceState::descriptor()).unwrap();
+        let nexus = engine.register_table(predecessor_descriptor).unwrap();
+        engine.commit_atomic(engine.begin_atomic_commit().assert(nexus, state)).unwrap();
+    }
+
+    #[test]
+    fn a_store_1_4_wrote_is_upgraded_on_open_keeping_all_but_the_retired_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("belief.matrix");
+        let old = predecessor_state();
+        write_predecessor(&path, old.clone());
+
+        let upgraded = BeliefMatrix::open(&path).unwrap().load().unwrap().expect("the Nexus record");
+        let expected = Configuration {
+            configuration_revision: old.configuration.configuration_revision,
+            subscriber_capacity_option: old.configuration.subscriber_capacity_option,
+            ordinary_peers: old.configuration.ordinary_peers.clone(),
+            meta_peers_option: old.configuration.meta_peers_option.clone(),
+            harness_layout_vector: old.configuration.harness_layout_vector.clone(),
+            placement_default_vector: old.configuration.placement_default_vector.clone(),
+            retention_policy: old.configuration.retention_policy.clone(),
+            git_executable_option: Some(emission_belief_nexus::GitExecutable(git())),
+        };
+        assert_eq!(upgraded.owner, old.owner);
+        assert_eq!(upgraded.configuration, expected);
+        assert_eq!(upgraded.next_event_sequence, old.event_sequence.0);
+        assert!(upgraded.repositories.is_empty() && upgraded.workspaces.is_empty());
+
+        let reopened = BeliefMatrix::open(&path).unwrap().load().unwrap();
+        assert_eq!(reopened, Some(upgraded), "a second open finds the store already current");
     }
 }

@@ -85,27 +85,6 @@ pub struct MetaPeers(pub signal_belief_nexus::PeerList);
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub struct NexusFrameCapacity(pub meta_signal_belief_nexus::ByteLimit);
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
-pub struct NexusTransportTimeout(pub meta_signal_belief_nexus::Timeout);
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
-pub struct TranslatorSets(pub alloc::vec::Vec<meta_signal_belief_nexus::Set>);
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
 pub struct Configuration {
     pub configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
     pub subscriber_capacity_option: core::option::Option<SubscriberCapacity>,
@@ -116,9 +95,9 @@ pub struct Configuration {
         meta_signal_belief_nexus::PlacementDefault,
     >,
     pub retention_policy: meta_signal_belief_nexus::RetentionPolicy,
-    pub nexus_frame_capacity_option: core::option::Option<NexusFrameCapacity>,
-    pub nexus_transport_timeout_option: core::option::Option<NexusTransportTimeout>,
-    pub translator_sets: TranslatorSets,
+    pub git_executable_option: core::option::Option<
+        emission_belief_nexus::GitExecutable,
+    >,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]

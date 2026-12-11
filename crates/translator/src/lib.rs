@@ -9,7 +9,6 @@
 //! `src/generated/translator.rs` by ethos-zero; the flake's check refuses a
 //! committed generation that differs from what the source generates.
 
-mod configuration;
 pub mod emission;
 #[rustfmt::skip]
 #[path = "generated/translator.rs"]
@@ -44,9 +43,9 @@ mod tests {
     use signal_belief_nexus as public;
 
     #[test]
-    fn the_deployment_names_eighteen_settings_each_once() {
+    fn the_deployment_names_eleven_settings_each_once() {
         let sets = include_str!("../deployment.datom").deployment_sets().expect("the deployment reads");
-        assert_eq!(sets.len(), 18, "{sets:?}");
+        assert_eq!(sets.len(), 11, "{sets:?}");
         assert_eq!(sets[0], meta::Set::SubscriberCapacity(64));
         assert!(sets.contains(&meta::Set::PlacementDefault(meta::PlacementDefault {
             kind: public::Kind::Vision,

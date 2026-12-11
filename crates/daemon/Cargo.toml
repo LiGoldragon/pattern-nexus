@@ -1,6 +1,6 @@
 [package]
 name = "belief-nexus-daemon"
-version = "1.4.5"
+version = "1.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -13,6 +13,7 @@ belief-nexus-core = { path = "../core" }
 belief-nexus-wire = { path = "../wire" }
 emission-belief-nexus = { path = "../emission" }
 meta-signal-belief-nexus.workspace = true
+meta-signal-belief-nexus-1-4.workspace = true
 signal-belief-nexus.workspace = true
 signal.workspace = true
 nexus.workspace = true

@@ -55,10 +55,10 @@ transport and the login the Nexus runs as. Configuration changes one field
 atomically: `None` is an authorized unconditional set; `Some(revision)` is
 compare-and-set. `Configured` returns the resulting coherent revision. At its
 first start, to a Matrix that holds nothing yet, the Nexus applies its
-deployment from revision 0, then its own two sockets, and stores the result
-before it binds a socket; a Matrix that exists holds the configuration, and
-the deployment is not applied to it. The translator keeps nothing: a setting
-an emission needs reaches it inside the emission.
+deployment from revision 0 and stores the result before it binds a socket; a
+Matrix that exists holds the configuration, and the deployment is not applied
+to it. The translator keeps nothing: the Git executable, the one setting it
+runs by, reaches it inside each emission attempt.
 
 `emission.ethos` is the Nexus-to-translator effect contract, an `Emission`
 root: four emissions (Snapshot, Publish, InspectPublication, Clean), each

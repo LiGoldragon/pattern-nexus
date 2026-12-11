@@ -5,6 +5,7 @@
   "git+https://github.com/LiGoldragon/matrix-engine?rev=5cae50a1ac58df32f19d6a9c846735ddef72321a#0.20.1": "1rqz9z78zr27p4bl638kajf9b2vpgm1zj290x6ylx9f4masw12p3",
   "git+https://github.com/LiGoldragon/matrix.git?rev=403422674d4dfe6e1f5a20a5b1f327dd3ea53535#matrix@0.2.0": "1gp4ywsgd5q415symigbg290imbm1lwcdlv20r5ljiyzjfb73624",
   "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=d931251cc293066d5d80b546dd1231c9607f45d5#1.4.0": "155pwyyddf9bbf1k3sxwg8qp96ghd4mvnxaksrhsam0nhk2ymksp",
+  "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f#1.5.0": "0nij97hv6i7f0yvmbv8ijhk9k9v89a6m8k0mw0c1k5h85wc1f43c",
   "git+https://github.com/LiGoldragon/nexus?rev=b2f872e57ee40cce5c94c30b157fb161fff2140c#0.14.0": "16krva3r06k9zylclcc6my343y6i6252flidyg7441pi564hzf70",
   "git+https://github.com/LiGoldragon/nexus?rev=b2f872e57ee40cce5c94c30b157fb161fff2140c#nexus-exchange@0.8.0": "16krva3r06k9zylclcc6my343y6i6252flidyg7441pi564hzf70",
   "git+https://github.com/LiGoldragon/nexus?rev=b2f872e57ee40cce5c94c30b157fb161fff2140c#nexus-querying@0.8.0": "16krva3r06k9zylclcc6my343y6i6252flidyg7441pi564hzf70",

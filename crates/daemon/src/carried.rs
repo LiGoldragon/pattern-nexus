@@ -6,7 +6,7 @@
 //! (`Emittable` in `emission-belief-nexus`); this is the Nexus's end of the
 //! same emissions.
 
-use crate::{ConfigurationReporting, Daemon, EmissionPort, MemoryStore};
+use crate::{Daemon, EmissionPort, MemoryStore};
 use emission_belief_nexus as emission;
 use emission_belief_nexus::Emitted;
 use nexus::Unobserved;
@@ -89,9 +89,13 @@ impl<E: EmissionPort, M: MemoryStore> EffectEmitting for Daemon<E, M> {
         effect: Effect,
     ) -> Result<Effect::Outcome, Unobserved> {
         let revision = self.memory.configuration.configuration_revision;
+        // With no Git to run, nothing is submitted.
+        let Some(git_executable) = self.memory.configuration.git_executable_option.clone() else {
+            return Err(Unobserved::Unsubmitted);
+        };
         let attempt = emission::EmissionAttempt {
             configuration_revision: revision,
-            translator_configuration: self.memory.configuration.translator_configuration(),
+            git_executable,
             emission: effect.carried(),
         };
         let attempted = self.effects.emit(attempt)?;

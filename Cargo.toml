@@ -14,7 +14,10 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 signal-belief-nexus = { git = "https://github.com/LiGoldragon/signal-belief-nexus", rev = "5cef07c5329995411165590b461a3b297e6e2876", default-features = false }
-meta-signal-belief-nexus = { git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "d931251cc293066d5d80b546dd1231c9607f45d5", default-features = false }
+meta-signal-belief-nexus = { git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f", default-features = false }
+# The meta contract 1.4.0, whose Set the Nexus record of a 1.4.x Matrix holds: read only to
+# upgrade such a store on open.
+meta-signal-belief-nexus-1-4 = { package = "meta-signal-belief-nexus", git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "d931251cc293066d5d80b546dd1231c9607f45d5", default-features = false }
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
 nexus = { git = "https://github.com/LiGoldragon/nexus", rev = "b2f872e57ee40cce5c94c30b157fb161fff2140c", default-features = false }
 nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "b2f872e57ee40cce5c94c30b157fb161fff2140c", default-features = false }

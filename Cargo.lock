@@ -16,10 +16,10 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "belief-nexus-core"
-version = "1.4.5"
+version = "1.5.0"
 dependencies = [
  "emission-belief-nexus",
- "meta-signal-belief-nexus",
+ "meta-signal-belief-nexus 1.5.0",
  "sha2",
  "signal-belief-nexus",
  "translator",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-daemon"
-version = "1.4.5"
+version = "1.5.0"
 dependencies = [
  "belief-nexus-core",
  "belief-nexus-wire",
@@ -35,7 +35,8 @@ dependencies = [
  "futures-util",
  "kameo",
  "matrix-engine",
- "meta-signal-belief-nexus",
+ "meta-signal-belief-nexus 1.4.0",
+ "meta-signal-belief-nexus 1.5.0",
  "nexus",
  "nexus-exchange",
  "nexus-querying",
@@ -51,12 +52,12 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-translator"
-version = "1.4.5"
+version = "1.5.0"
 dependencies = [
  "belief-nexus-wire",
  "datom-codec",
  "emission-belief-nexus",
- "meta-signal-belief-nexus",
+ "meta-signal-belief-nexus 1.5.0",
  "nix",
  "protos",
  "rkyv",
@@ -70,10 +71,10 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-wire"
-version = "1.4.5"
+version = "1.5.0"
 dependencies = [
  "datom-codec",
- "meta-signal-belief-nexus",
+ "meta-signal-belief-nexus 1.5.0",
  "nexus-exchange",
  "protos",
  "rkyv",
@@ -248,10 +249,10 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emission-belief-nexus"
-version = "1.4.5"
+version = "1.5.0"
 dependencies = [
  "datom-codec",
- "meta-signal-belief-nexus",
+ "meta-signal-belief-nexus 1.5.0",
  "protos",
  "rkyv",
  "signal",
@@ -530,6 +531,17 @@ dependencies = [
 name = "meta-signal-belief-nexus"
 version = "1.4.0"
 source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=d931251cc293066d5d80b546dd1231c9607f45d5#d931251cc293066d5d80b546dd1231c9607f45d5"
+dependencies = [
+ "rkyv",
+ "signal",
+ "signal-belief-nexus",
+ "translator",
+]
+
+[[package]]
+name = "meta-signal-belief-nexus"
+version = "1.5.0"
+source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f#fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f"
 dependencies = [
  "datom-codec",
  "protos",

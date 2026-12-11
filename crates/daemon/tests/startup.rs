@@ -6,7 +6,7 @@
 use belief_nexus_daemon::bootstrap::RunningUser;
 use belief_nexus_daemon::{
     BeliefMatrix, BootstrapError, Daemon, DaemonBootstrap, Deployment, DeploymentFile, EmissionPort,
-    FileStarting, MatrixOpening, MemoryImage, MemoryStore, OrdinaryPeers, PreparesMemory, TranslatorSets,
+    FileStarting, MatrixOpening, MemoryImage, MemoryStore, OrdinaryPeers, PreparesMemory,
 };
 use nexus_serving::{InstanceId, NexusBootstrap};
 use emission_belief_nexus as emission;
@@ -95,9 +95,7 @@ fn stored_image(path: &Path) -> MemoryImage {
             harness_layout_vector: Vec::new(),
             placement_default_vector: Vec::new(),
             retention_policy: meta::RetentionPolicy::KeepAll,
-            nexus_frame_capacity_option: None,
-            nexus_transport_timeout_option: None,
-            translator_sets: TranslatorSets(Vec::new()),
+            git_executable_option: None,
         },
         repositories: Vec::new(),
         workspaces: Vec::new(),
@@ -462,19 +460,13 @@ fn a_fresh_matrix_is_stored_first_with_the_deployment_and_a_held_one_takes_none(
     let stored = loaded_image(&path).expect("the first stored image");
     assert_eq!(
         stored.configuration.configuration_revision,
-        meta::ConfigurationRevision(4),
-        "two of the deployment's sets, then the Nexus's two sockets, one revision each"
+        meta::ConfigurationRevision(2),
+        "two of the deployment's sets, one revision each; the refused one takes none"
     );
     assert_eq!(stored.configuration.subscriber_capacity_option.map(|capacity| capacity.0), Some(64));
     assert_eq!(
-        stored.configuration.translator_sets,
-        TranslatorSets(vec![
-            meta::Set::GitExecutable(wire::ExecutablePath("/example/bin/git".into())),
-            meta::Set::NexusSocket(meta::SocketPath(tree.runtime().join("belief.sock").to_string_lossy().into_owned())),
-            meta::Set::MetaNexusSocket(meta::SocketPath(
-                tree.runtime().join("belief-meta.sock").to_string_lossy().into_owned()
-            )),
-        ])
+        stored.configuration.git_executable_option,
+        Some(emission::GitExecutable(wire::ExecutablePath("/example/bin/git".into())))
     );
 
     let held = Daemon::start_file(
