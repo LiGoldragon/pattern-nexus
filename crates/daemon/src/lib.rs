@@ -10,12 +10,14 @@ pub use belief_nexus_wire::meta_call::Call_Data as MetaCall;
 pub use belief_nexus_wire::public_call::Call_Data as PublicCall;
 use belief_nexus_wire::meta_call;
 use nexus_serving::NexusBootstrap;
+use carried::{Carried, Unanswered};
 use emission_belief_nexus as emission;
 use meta_signal_belief_nexus as meta;
 use signal_belief_nexus as wire;
 use std::{collections::HashMap, path::PathBuf};
 
 pub mod bootstrap;
+pub mod carried;
 #[path = "matrix.rs"]
 mod matrix;
 pub mod server;
@@ -137,16 +139,6 @@ fn setting_owner(set: &meta::Set) -> meta::Keeper {
     }
 }
 
-fn emission_mismatch(query: &emission::Input) -> emission::Output {
-    let diagnostic = wire::Diagnostic { executable_path: wire::ExecutablePath(String::new()), exit_status_option: None, string: "emission outcome configuration revision mismatch".into() };
-    match query {
-        emission::Input::Snapshot(repository) => emission::Output::EmissionRefused(emission::EmissionRefusal::Source(emission::SourceRefusal { repository: repository.clone(), source_operation: emission::SourceOperation::ReadingMain, source_evidence: emission::SourceEvidence::Translator(diagnostic) })),
-        emission::Input::Publish(value) => emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal { workspace: value.workspace.clone(), publication_operation: emission::PublicationOperation::StagingGeneration, publication_evidence: emission::PublicationEvidence::Translator(diagnostic) })),
-        emission::Input::InspectPublication(value) => emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal { workspace: value.workspace.clone(), publication_operation: emission::PublicationOperation::InspectingPointer, publication_evidence: emission::PublicationEvidence::Translator(diagnostic) })),
-        emission::Input::Clean(value) => emission::Output::CleanupRefused(wire::FileFailure { workspace: value.workspace.clone(), file_operation: wire::FileOperation::Cleaning, file_evidence: wire::FileEvidence::Translator(diagnostic) }),
-    }
-}
-
 fn resolve_refusal(error: ResolveError) -> wire::Refusal {
     match error {
         ResolveError::Ambiguous { name, repositories } => {
@@ -191,19 +183,6 @@ fn map_source(
             }),
             emission::SourceEvidence::Translator(value) => wire::SourceEvidence::Translator(value),
         },
-    }
-}
-
-fn map_emission(refusal: emission::EmissionRefusal) -> wire::Refusal {
-    match refusal {
-        emission::EmissionRefusal::Source(value) => {
-            wire::Refusal::Source(map_source(value, wire::SourceOperation::Snapshotting))
-        }
-        emission::EmissionRefusal::PublicationFailed(value) => wire::Refusal::File(wire::FileFailure {
-            workspace: value.workspace,
-            file_operation: wire::FileOperation::Staging,
-            file_evidence: wire::FileEvidence::PermissionDenied,
-        }),
     }
 }
 
@@ -267,42 +246,43 @@ fn watch_unavailable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carried::Diagnosed as _;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct FakeEffects {
-        replies: VecDeque<emission::Output>,
-        calls: Vec<emission::Input>,
+        replies: VecDeque<emission::Outcome>,
+        calls: Vec<emission::Emission>,
         publish_from_query: bool,
         cleanup_failures: usize,
     }
 
     impl EmissionPort for FakeEffects {
-        fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAttemptOutcome {
+        fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer {
             let revision = attempt.configuration_revision;
-            let query = attempt.input;
+            let query = attempt.emission;
             self.calls.push(query.clone());
             let response = if let Some(reply) = self.replies.pop_front() {
                 reply
             } else {
                 match query {
-                    emission::Input::Publish(publication) if self.publish_from_query => emission::Output::Published(emission::PublicationState {
+                    emission::Emission::Publish(publication) if self.publish_from_query => emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
                         workspace: publication.workspace,
                         publication_identity: emission::PublicationIdentity {
                             generation_id: publication.generation_id,
                             publication_revision: publication.intended_publication.0,
                         },
-                    }),
-                    emission::Input::Clean(request) if self.cleanup_failures > 0 => {
+                    })),
+                    emission::Emission::Clean(request) if self.cleanup_failures > 0 => {
                         self.cleanup_failures -= 1;
-                        emission::Output::CleanupRefused(wire::FileFailure { workspace: request.workspace, file_operation: wire::FileOperation::Cleaning, file_evidence: wire::FileEvidence::PermissionDenied })
+                        emission::Outcome::Cleaning(emission::Cleaning::Refused(wire::FileFailure { workspace: request.workspace, file_operation: wire::FileOperation::Cleaning, file_evidence: wire::FileEvidence::PermissionDenied }))
                     }
-                    emission::Input::Clean(request) => emission::Output::Cleaned(emission::CleanupState { workspace: request.workspace, publication_identity: request.publication_identity, cleanup_outcome: emission::CleanupOutcome::Removed }),
+                    emission::Emission::Clean(request) => emission::Outcome::Cleaning(emission::Cleaning::Cleaned(emission::CleanupState { workspace: request.workspace, publication_identity: request.publication_identity, cleanup_outcome: emission::CleanupOutcome::Removed })),
                     _ => panic!("missing effect reply"),
                 }
             };
-            emission::EmissionAttemptOutcome { configuration_revision: revision, output: response }
+            emission::EmissionAnswer::Attempted(emission::EmissionAttemptOutcome { configuration_revision: revision, outcome: response })
         }
     }
 
@@ -543,7 +523,7 @@ mod tests {
         daemon: &Daemon<FakeEffects, FakeMemory>,
         next: &emission::SourceSnapshot,
         workspace: &wire::Workspace,
-    ) -> emission::Output {
+    ) -> emission::Outcome {
         let stored = daemon.workspace(workspace).unwrap();
         let mut core = rebuild_core(&daemon.memory).unwrap();
         core.observe(next.clone().into()).unwrap();
@@ -555,21 +535,21 @@ mod tests {
             layout: stored.layout.clone(),
             retention_policy: stored.retention_policy.clone(),
         }).unwrap();
-        emission::Output::Published(emission::PublicationState {
+        emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
             workspace: workspace.clone(),
             publication_identity: emission::PublicationIdentity {
                 generation_id: publication.generation_id,
                 publication_revision: publication.intended_publication.0,
             },
-        })
+        }))
     }
 
     #[test]
     fn login_owner_survives_cli_pid_changes_and_meta_rejects_other_login() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ].into(),
             publish_from_query: true,
             ..Default::default()
@@ -627,8 +607,8 @@ mod tests {
         image.configuration.ordinary_peers.0 .0.push(peer_two);
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ].into(), ..Default::default()
         };
         let memory = FakeMemory { image: Some(image), ..Default::default() };
@@ -730,8 +710,8 @@ mod tests {
     fn register_observes_main_again_before_returning() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("two", "two")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("two", "two"))),
             ]
             .into(),
             ..Default::default()
@@ -757,7 +737,7 @@ mod tests {
     #[test]
     fn register_rejects_a_snapshot_for_an_unrequested_repository_before_mutation() {
         let effects = FakeEffects {
-            replies: [emission::Output::Snapshotted(other_snapshot("one", "other"))].into(),
+            replies: [emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("one", "other")))].into(),
             ..Default::default()
         };
         let initial = ready_memory();
@@ -775,28 +755,35 @@ mod tests {
         assert!(matches!(response, wire::Output::Refused(wire::Refusal::NotReady)));
         assert_eq!(daemon.memory, initial);
         assert_eq!(daemon.store.stores, 0);
-        assert_eq!(daemon.effects.calls, vec![emission::Input::Snapshot(repository())]);
+        assert_eq!(daemon.effects.calls, vec![emission::Emission::Snapshot(repository())]);
     }
 
     #[test]
     fn register_refusals_are_bound_to_the_requested_repository() {
-        let wrong_repository = emission::Output::EmissionRefused(emission::EmissionRefusal::Source(emission::SourceRefusal {
+        let wrong_repository = emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
             repository: other_repository(),
             source_operation: emission::SourceOperation::ReadingMain,
             source_evidence: emission::SourceEvidence::MainUnavailable,
         }));
-        let wrong_variant = emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        let wrong_variant = emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
             workspace: workspace(),
             publication_operation: emission::PublicationOperation::StagingGeneration,
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
         }));
-        let matching = emission::Output::EmissionRefused(emission::EmissionRefusal::Source(emission::SourceRefusal {
+        let matching = emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
             repository: repository(),
             source_operation: emission::SourceOperation::ReadingMain,
             source_evidence: emission::SourceEvidence::MainUnavailable,
         }));
 
-        for (reply, matches_request) in [(wrong_repository, false), (wrong_variant, false), (matching, true)] {
+        // Another repository's refusal is not this request's; another
+        // emission's outcome is this emission unanswered, its own refusal.
+        let unanswered = wire::SourceEvidence::Translator(carried::Unanswered::OtherOutcome.diagnostic());
+        for (reply, bound_evidence) in [
+            (wrong_repository, None),
+            (wrong_variant, Some(unanswered)),
+            (matching, Some(wire::SourceEvidence::MainUnavailable)),
+        ] {
             let initial = ready_memory();
             let expected_resolution = wire::Resolution { found: wire::Found(Vec::new()), missing: wire::Missing(vec![module()]) };
             let mut daemon = Daemon::start(
@@ -807,14 +794,14 @@ mod tests {
 
             let response = daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) });
 
-            if matches_request {
+            if let Some(evidence) = bound_evidence {
                 assert!(matches!(
                     response,
                     wire::Output::Refused(wire::Refusal::Source(wire::SourceFailure {
                         repository: failed_repository,
                         source_operation: wire::SourceOperation::Snapshotting,
-                        source_evidence: wire::SourceEvidence::MainUnavailable,
-                    })) if failed_repository == repository()
+                        source_evidence,
+                    })) if failed_repository == repository() && source_evidence == evidence
                 ));
             } else {
                 assert!(matches!(response, wire::Output::Refused(wire::Refusal::NotReady)));
@@ -831,8 +818,8 @@ mod tests {
     fn register_handoff_ignores_a_snapshot_for_another_repository() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(other_snapshot("two", "other")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("two", "other"))),
             ]
             .into(),
             ..Default::default()
@@ -867,8 +854,8 @@ mod tests {
             bootstrap(),
             FakeEffects {
                 replies: [
-                    emission::Output::Snapshotted(snapshot("one", "one")),
-                    emission::Output::Snapshotted(snapshot("one", "one")),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
                 ].into(),
                 publish_from_query: true,
                 ..Default::default()
@@ -884,9 +871,9 @@ mod tests {
         let next = snapshot("two", "two");
         let published = published_after_snapshot(&daemon, &next, &workspace());
         daemon.effects.replies.extend([
-            emission::Output::Snapshotted(next.clone()),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(next.clone())),
             published,
-            emission::Output::Snapshotted(next.clone()),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(next.clone())),
         ]);
 
         assert!(matches!(
@@ -909,7 +896,7 @@ mod tests {
             })), .. }])
         ));
 
-        daemon.effects.replies.push_back(emission::Output::Snapshotted(next));
+        daemon.effects.replies.push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(next)));
         assert!(daemon.observe_repositories().is_empty());
         assert_eq!(daemon.workspace(&workspace()).unwrap().furnished_workspace_option.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
     }
@@ -920,8 +907,8 @@ mod tests {
             bootstrap(),
             FakeEffects {
                 replies: [
-                    emission::Output::Snapshotted(snapshot("one", "one")),
-                    emission::Output::Snapshotted(snapshot("one", "one")),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
                 ].into(),
                 publish_from_query: true,
                 ..Default::default()
@@ -937,13 +924,13 @@ mod tests {
         let events = daemon.events.len();
         let next = snapshot("two", "two");
         daemon.effects.replies.extend([
-            emission::Output::Snapshotted(next.clone()),
-            emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(next.clone())),
+            emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
                 workspace: workspace(),
                 publication_operation: emission::PublicationOperation::StagingGeneration,
                 publication_evidence: emission::PublicationEvidence::PermissionDenied,
             })),
-            emission::Output::Snapshotted(next),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(next)),
         ]);
 
         assert!(matches!(
@@ -968,8 +955,8 @@ mod tests {
             bootstrap(),
             FakeEffects {
                 replies: [
-                    emission::Output::Snapshotted(snapshot("one", "one")),
-                    emission::Output::Snapshotted(snapshot("one", "one")),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
                 ].into(),
                 publish_from_query: true,
                 ..Default::default()
@@ -983,9 +970,9 @@ mod tests {
         ));
         let before = daemon.memory.clone();
         let stores = daemon.store.stores;
-        let publishes = daemon.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count();
+        let publishes = daemon.effects.calls.iter().filter(|query| matches!(query, emission::Emission::Publish(_))).count();
         daemon.store.fail_at = Some(stores + 1);
-        daemon.effects.replies.push_back(emission::Output::Snapshotted(snapshot("two", "two")));
+        daemon.effects.replies.push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("two", "two"))));
 
         assert!(matches!(
             daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) }),
@@ -997,7 +984,7 @@ mod tests {
         assert_eq!(daemon.memory, before);
         assert_eq!(daemon.store.image, Some(before));
         assert_eq!(daemon.store.stores, stores + 1);
-        assert_eq!(daemon.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count(), publishes);
+        assert_eq!(daemon.effects.calls.iter().filter(|query| matches!(query, emission::Emission::Publish(_))).count(), publishes);
         assert_eq!(daemon.core.resolve(&[module()]).unwrap().found.0, vec![module()]);
     }
 
@@ -1005,8 +992,8 @@ mod tests {
     fn pending_is_durable_before_publish_and_post_pointer_failure_keeps_it() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1037,8 +1024,8 @@ mod tests {
     fn exact_pending_recovers_after_restart() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1072,7 +1059,7 @@ mod tests {
             }),
         };
         let effects = FakeEffects {
-            replies: [emission::Output::Inspected(inspection)].into(),
+            replies: [emission::Outcome::Inspecting(emission::Inspecting::Inspected(inspection))].into(),
             ..Default::default()
         };
         let memory = FakeMemory {
@@ -1083,7 +1070,7 @@ mod tests {
         assert!(second.memory.workspaces[0].publication_option.is_none());
         assert!(second.memory.workspaces[0].furnished_workspace_option.is_some());
         assert!(second.effects.calls.iter().all(|query| {
-            !matches!(query, emission::Input::Publish(_))
+            !matches!(query, emission::Emission::Publish(_))
         }));
     }
 
@@ -1091,8 +1078,8 @@ mod tests {
     fn startup_reconciles_the_source_commit_crash_window() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1109,7 +1096,7 @@ mod tests {
         let committed = Arc::new(Mutex::new(None));
         daemon.store.committed = Some(committed.clone());
         daemon.store.commit_then_panic_at = Some(daemon.store.stores + 1);
-        daemon.effects.replies.push_back(emission::Output::Snapshotted(snapshot("two", "two")));
+        daemon.effects.replies.push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("two", "two"))));
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| daemon.observe_repositories()));
         assert!(panic.is_err(), "fixture must stop after the newer source snapshot is durable");
 
@@ -1130,7 +1117,7 @@ mod tests {
         assert_eq!(recovered.publication_revision, wire::PublicationRevision(2));
         assert!(restarted.memory.workspaces[0].publication_option.is_none());
         assert_eq!(
-            restarted.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count(),
+            restarted.effects.calls.iter().filter(|query| matches!(query, emission::Emission::Publish(_))).count(),
             1
         );
     }
@@ -1139,8 +1126,8 @@ mod tests {
     fn startup_reconciles_each_affected_workspace_once() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1169,7 +1156,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            restarted.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count(),
+            restarted.effects.calls.iter().filter(|query| matches!(query, emission::Emission::Publish(_))).count(),
             2
         );
         assert!(restarted.memory.workspaces.iter().all(|workspace| {
@@ -1182,8 +1169,8 @@ mod tests {
     fn ambiguous_settled_workspace_starts_and_preserves_its_success() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1219,15 +1206,15 @@ mod tests {
             event.frame,
             Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure { refusal_kind: wire::RefusalKind::Source, .. }))
         )));
-        assert!(restarted.effects.calls.iter().all(|query| !matches!(query, emission::Input::Publish(_))));
+        assert!(restarted.effects.calls.iter().all(|query| !matches!(query, emission::Emission::Publish(_))));
     }
 
     #[test]
     fn startup_retry_memory_failure_is_typed_and_the_next_restart_retries() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1260,7 +1247,7 @@ mod tests {
             event.frame,
             Frame::Changed(wire::Furnishing::RefurnishFailed(wire::RefurnishFailure { refusal_kind: wire::RefusalKind::Matrix, .. }))
         )));
-        assert!(failed.effects.calls.iter().all(|query| !matches!(query, emission::Input::Publish(_))));
+        assert!(failed.effects.calls.iter().all(|query| !matches!(query, emission::Emission::Publish(_))));
 
         let durable = failed.store.image.clone().unwrap();
         let recovered = Daemon::start(
@@ -1270,7 +1257,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            recovered.effects.calls.iter().filter(|query| matches!(query, emission::Input::Publish(_))).count(),
+            recovered.effects.calls.iter().filter(|query| matches!(query, emission::Emission::Publish(_))).count(),
             1
         );
         assert!(recovered.memory.workspaces[0].publication_option.is_none());
@@ -1284,8 +1271,8 @@ mod tests {
     fn current_successful_basis_is_quiet_on_startup() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1317,9 +1304,9 @@ mod tests {
     fn unchanged_watch_is_quiet_and_subscriber_capacity_counts_active() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             ..Default::default()
@@ -1478,8 +1465,8 @@ mod tests {
     fn changed_watch_announces_only_successful_publication() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1501,7 +1488,7 @@ mod tests {
         daemon
             .effects
             .replies
-            .push_back(emission::Output::Snapshotted(snapshot("two", "two")));
+            .push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("two", "two"))));
         let events = daemon.observe_repositories();
         assert_eq!(events.len(), 2);
         assert!(matches!(&events[0].frame, Frame::Changed(wire::Furnishing::Furnished(_))));
@@ -1521,10 +1508,10 @@ mod tests {
     fn watch_mismatch_preserves_every_repository_and_workspace() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(other_snapshot("other-one", "other")),
-                emission::Output::Snapshotted(other_snapshot("other-one", "other")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1554,8 +1541,8 @@ mod tests {
         let stores = daemon.store.stores;
 
         daemon.effects.replies.extend([
-            emission::Output::Snapshotted(other_snapshot("other-two", "malformed")),
-            emission::Output::Snapshotted(other_snapshot("other-one", "other")),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-two", "malformed"))),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other"))),
         ]);
         assert!(daemon.observe_repositories().is_empty());
         assert_eq!(daemon.memory, before);
@@ -1570,10 +1557,10 @@ mod tests {
     fn watch_refusals_are_bound_to_the_requested_repository() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(other_snapshot("other-one", "other")),
-                emission::Output::Snapshotted(other_snapshot("other-one", "other")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other"))),
             ].into(),
             publish_from_query: true,
             ..Default::default()
@@ -1597,27 +1584,41 @@ mod tests {
         let requested = daemon.core.requested(&workspace()).map(<[_]>::to_vec);
         let retry = daemon.core.retry_workspaces();
         let resolution = daemon.core.resolve(&[module()]).unwrap();
-        let unchanged_other = || emission::Output::Snapshotted(other_snapshot("other-one", "other"));
+        let unchanged_other = || emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other")));
+        // Another repository's refusal leaves this one unavailable; another
+        // emission's outcome is this emission unanswered, its own refusal.
+        let unanswered = WatchFailure {
+            repository: repository(),
+            source_revision_option: Some(wire::SourceRevision("one".into())),
+            source_failure: wire::SourceFailure {
+                repository: repository(),
+                source_operation: wire::SourceOperation::Watching,
+                source_evidence: wire::SourceEvidence::Translator(carried::Unanswered::OtherOutcome.diagnostic()),
+            },
+        };
         let malformed = [
-            emission::Output::EmissionRefused(emission::EmissionRefusal::Source(emission::SourceRefusal {
-                repository: other_repository(),
-                source_operation: emission::SourceOperation::ReadingMain,
-                source_evidence: emission::SourceEvidence::MainUnavailable,
-            })),
-            emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
-                workspace: workspace(),
-                publication_operation: emission::PublicationOperation::StagingGeneration,
-                publication_evidence: emission::PublicationEvidence::PermissionDenied,
-            })),
+            (
+                emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
+                    repository: other_repository(),
+                    source_operation: emission::SourceOperation::ReadingMain,
+                    source_evidence: emission::SourceEvidence::MainUnavailable,
+                })),
+                watch_unavailable(repository(), Some(wire::SourceRevision("one".into()))),
+            ),
+            (
+                emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
+                    workspace: workspace(),
+                    publication_operation: emission::PublicationOperation::StagingGeneration,
+                    publication_evidence: emission::PublicationEvidence::PermissionDenied,
+                })),
+                unanswered,
+            ),
         ];
 
-        for refusal in malformed {
+        for (refusal, failure) in malformed {
             daemon.effects.replies.extend([refusal, unchanged_other()]);
             assert!(daemon.observe_repositories().is_empty());
-            assert_eq!(
-                daemon.watch_failures,
-                vec![watch_unavailable(repository(), Some(wire::SourceRevision("one".into())))]
-            );
+            assert_eq!(daemon.watch_failures, vec![failure]);
             assert_eq!(daemon.memory, before);
             assert_eq!(daemon.store.stores, stores);
             assert_eq!(daemon.core.requested(&workspace()).map(<[_]>::to_vec), requested);
@@ -1626,7 +1627,7 @@ mod tests {
         }
 
         daemon.effects.replies.extend([
-            emission::Output::EmissionRefused(emission::EmissionRefusal::Source(emission::SourceRefusal {
+            emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
                 repository: repository(),
                 source_operation: emission::SourceOperation::ReadingTree,
                 source_evidence: emission::SourceEvidence::MainUnavailable,
@@ -1663,8 +1664,8 @@ mod tests {
         });
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1770,8 +1771,8 @@ mod tests {
         });
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1804,29 +1805,29 @@ mod tests {
         daemon.memory.cleanup_maintenance.push(maintenance.clone());
         let subscription = daemon.subscribe(first_owner).unwrap();
 
-        daemon.effects.replies.push_back(emission::Output::CleanupRefused(wire::FileFailure {
+        daemon.effects.replies.push_back(emission::Outcome::Cleaning(emission::Cleaning::Refused(wire::FileFailure {
             workspace: workspace_named("second"),
             file_operation: wire::FileOperation::Cleaning,
             file_evidence: wire::FileEvidence::PermissionDenied,
-        }));
+        })));
         daemon.run_cleanup(maintenance.clone());
         assert!(daemon.drain(subscription.id).unwrap().is_empty());
         assert!(daemon.memory.cleanup_maintenance.contains(&maintenance));
 
-        daemon.effects.replies.push_back(emission::Output::CleanupRefused(wire::FileFailure {
+        daemon.effects.replies.push_back(emission::Outcome::Cleaning(emission::Cleaning::Refused(wire::FileFailure {
             workspace: workspace_named("first"),
             file_operation: wire::FileOperation::Staging,
             file_evidence: wire::FileEvidence::PermissionDenied,
-        }));
+        })));
         daemon.run_cleanup(maintenance.clone());
         assert!(daemon.drain(subscription.id).unwrap().is_empty());
         assert!(daemon.memory.cleanup_maintenance.contains(&maintenance));
 
-        daemon.effects.replies.push_back(emission::Output::CleanupRefused(wire::FileFailure {
+        daemon.effects.replies.push_back(emission::Outcome::Cleaning(emission::Cleaning::Refused(wire::FileFailure {
             workspace: workspace_named("first"),
             file_operation: wire::FileOperation::Cleaning,
             file_evidence: wire::FileEvidence::PermissionDenied,
-        }));
+        })));
         daemon.run_cleanup(maintenance.clone());
         assert!(matches!(
             daemon.drain(subscription.id).as_deref(),
@@ -1841,7 +1842,7 @@ mod tests {
         ));
         assert!(daemon.memory.cleanup_maintenance.contains(&maintenance));
         let clean_requests: Vec<_> = daemon.effects.calls.iter().filter_map(|query| match query {
-            emission::Input::Clean(request) => Some(request),
+            emission::Emission::Clean(request) => Some(request),
             _ => None,
         }).collect();
         assert_eq!(clean_requests.len(), 3);
@@ -1852,8 +1853,8 @@ mod tests {
     fn failed_refurnish_keeps_prior_success_and_emits_no_success() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -1871,28 +1872,24 @@ mod tests {
             wire::Output::Furnished(_)
         ));
         let subscription = daemon.subscribe(wire::Owner::Login(caller().user_id)).unwrap();
-        daemon.effects.replies.push_back(emission::Output::Snapshotted(snapshot("two", "two")));
-        daemon.effects.replies.push_back(emission::Output::EmissionRefused(
-            emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        daemon.effects.replies.push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("two", "two"))));
+        daemon.effects.replies.push_back(emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
                 workspace: workspace(),
                 publication_operation: emission::PublicationOperation::StagingGeneration,
                 publication_evidence: emission::PublicationEvidence::PermissionDenied,
-            }),
-        ));
-        daemon.effects.replies.push_back(emission::Output::Inspected(
+            })));
+        daemon.effects.replies.push_back(emission::Outcome::Inspecting(emission::Inspecting::Inspected(
             emission::PublicationInspection {
                 workspace: workspace(),
                 publication_identity_option: None,
                 publication_manifest_option: None,
             },
-        ));
-        daemon.effects.replies.push_back(emission::Output::EmissionRefused(
-            emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        )));
+        daemon.effects.replies.push_back(emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
                 workspace: workspace(),
                 publication_operation: emission::PublicationOperation::StagingGeneration,
                 publication_evidence: emission::PublicationEvidence::PermissionDenied,
-            }),
-        ));
+            })));
         daemon.observe_repositories();
         let events = daemon.drain(subscription.id).unwrap();
         assert!(!events.is_empty());
@@ -1912,25 +1909,25 @@ mod tests {
 
     #[test]
     fn publication_refusals_are_bound_to_the_requested_workspace() {
-        let wrong_workspace_refusal = || emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        let wrong_workspace_refusal = || emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
             workspace: workspace_named("other"),
             publication_operation: emission::PublicationOperation::ReplacingPointer,
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
         }));
-        let wrong_variant_refusal = || emission::Output::EmissionRefused(emission::EmissionRefusal::Source(emission::SourceRefusal {
+        let wrong_variant_refusal = || emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
             repository: repository(),
             source_operation: emission::SourceOperation::ReadingMain,
             source_evidence: emission::SourceEvidence::MainUnavailable,
         }));
-        let matching_refusal = || emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        let matching_refusal = || emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
             workspace: workspace(),
             publication_operation: emission::PublicationOperation::ReplacingPointer,
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
         }));
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
                 wrong_workspace_refusal(),
             ].into(),
             ..Default::default()
@@ -1966,36 +1963,43 @@ mod tests {
             };
         }
 
-        for malformed in [wrong_workspace_refusal(), wrong_variant_refusal()] {
-            daemon.effects.replies.push_back(malformed);
-            assert!(matches!(daemon.publish(pending.clone()), wire::Output::Refused(wire::Refusal::NotReady)));
+        daemon.effects.replies.push_back(wrong_workspace_refusal());
+        assert!(matches!(daemon.publish(pending.clone()), wire::Output::Refused(wire::Refusal::NotReady)));
+        assert_unchanged!();
+        // Another emission's outcome is this publication unanswered: its own refusal.
+        for bound in [wrong_variant_refusal(), matching_refusal()] {
+            daemon.effects.replies.push_back(bound);
+            assert!(matches!(
+                daemon.publish(pending.clone()),
+                wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace: failed_workspace, .. }))
+                    if failed_workspace == workspace()
+            ));
             assert_unchanged!();
         }
-        daemon.effects.replies.push_back(matching_refusal());
-        assert!(matches!(
-            daemon.publish(pending.clone()),
-            wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace: failed_workspace, .. }))
-                if failed_workspace == workspace()
-        ));
-        assert_unchanged!();
 
-        for malformed in [wrong_workspace_refusal(), wrong_variant_refusal()] {
-            daemon.effects.replies.push_back(malformed);
-            assert!(matches!(daemon.recover_one(&workspace()), Some(wire::Output::Refused(wire::Refusal::NotReady))));
+        // The inspection recovery makes is answered the same way.
+        let inspection_refused = |workspace| emission::Outcome::Inspecting(emission::Inspecting::Refused(emission::PublicationRefusal {
+            workspace,
+            publication_operation: emission::PublicationOperation::InspectingPointer,
+            publication_evidence: emission::PublicationEvidence::PermissionDenied,
+        }));
+        daemon.effects.replies.push_back(inspection_refused(workspace_named("other")));
+        assert!(matches!(daemon.recover_one(&workspace()), Some(wire::Output::Refused(wire::Refusal::NotReady))));
+        assert_unchanged!();
+        for bound in [wrong_variant_refusal(), matching_refusal(), inspection_refused(workspace())] {
+            daemon.effects.replies.push_back(bound);
+            assert!(matches!(
+                daemon.recover_one(&workspace()),
+                Some(wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace: failed_workspace, .. })))
+                    if failed_workspace == workspace()
+            ));
             assert_unchanged!();
         }
-        daemon.effects.replies.push_back(matching_refusal());
-        assert!(matches!(
-            daemon.recover_one(&workspace()),
-            Some(wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace: failed_workspace, .. })))
-                if failed_workspace == workspace()
-        ));
-        assert_unchanged!();
     }
 
     #[test]
     fn published_state_completes_only_the_attempted_workspace() {
-        let refusal_for = |workspace| emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        let refusal_for = |workspace| emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
             workspace,
             publication_operation: emission::PublicationOperation::StagingGeneration,
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
@@ -2005,8 +2009,8 @@ mod tests {
         let absent = workspace_named("absent");
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
                 refusal_for(first.clone()),
             ].into(),
             ..Default::default()
@@ -2047,46 +2051,46 @@ mod tests {
             };
         }
 
-        daemon.effects.replies.push_back(emission::Output::Published(emission::PublicationState {
+        daemon.effects.replies.push_back(emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
             workspace: second.clone(),
             publication_identity: emission::PublicationIdentity {
                 generation_id: second_publication.generation_id.clone(),
                 publication_revision: second_publication.intended_publication.0,
             },
-        }));
+        })));
         assert!(matches!(daemon.publish(first_publication.clone()), wire::Output::Refused(wire::Refusal::NotReady)));
         assert_unchanged!();
 
-        daemon.effects.replies.push_back(emission::Output::Published(emission::PublicationState {
+        daemon.effects.replies.push_back(emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
             workspace: absent,
             publication_identity: emission::PublicationIdentity {
                 generation_id: wire::GenerationId("absent".into()),
                 publication_revision: wire::PublicationRevision(1),
             },
-        }));
+        })));
         assert!(matches!(daemon.publish(first_publication.clone()), wire::Output::Refused(wire::Refusal::NotReady)));
         assert_unchanged!();
 
-        daemon.effects.replies.push_back(emission::Output::Published(emission::PublicationState {
+        daemon.effects.replies.push_back(emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
             workspace: first.clone(),
             publication_identity: emission::PublicationIdentity {
                 generation_id: wire::GenerationId("wrong".into()),
                 publication_revision: first_publication.intended_publication.0,
             },
-        }));
+        })));
         assert!(matches!(
             daemon.publish(first_publication.clone()),
             wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace, .. })) if workspace == first
         ));
         assert_unchanged!();
 
-        daemon.effects.replies.push_back(emission::Output::Published(emission::PublicationState {
+        daemon.effects.replies.push_back(emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
             workspace: first.clone(),
             publication_identity: emission::PublicationIdentity {
                 generation_id: first_publication.generation_id.clone(),
                 publication_revision: first_publication.intended_publication.0,
             },
-        }));
+        })));
         assert!(matches!(daemon.publish(first_publication), wire::Output::Furnished(wire::FurnishedWorkspace { workspace, .. }) if workspace == first));
         assert!(daemon.core.pending_intent(&first).is_none());
         assert!(daemon.core.successful_publication(&first).is_some());
@@ -2098,7 +2102,7 @@ mod tests {
 
     #[test]
     fn inspected_state_recovers_only_the_requested_workspace() {
-        let refusal_for = |workspace| emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
+        let refusal_for = |workspace| emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
             workspace,
             publication_operation: emission::PublicationOperation::InspectingPointer,
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
@@ -2121,8 +2125,8 @@ mod tests {
         let second = workspace_named("second");
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
                 refusal_for(first.clone()),
             ].into(),
             ..Default::default()
@@ -2163,33 +2167,33 @@ mod tests {
             };
         }
 
-        daemon.effects.replies.push_back(emission::Output::Inspected(exact_inspection(second.clone(), &second_publication)));
+        daemon.effects.replies.push_back(emission::Outcome::Inspecting(emission::Inspecting::Inspected(exact_inspection(second.clone(), &second_publication))));
         assert!(matches!(daemon.recover_one(&first), Some(wire::Output::Refused(wire::Refusal::NotReady))));
         assert_unchanged!();
 
-        daemon.effects.replies.push_back(emission::Output::Inspected(emission::PublicationInspection {
+        daemon.effects.replies.push_back(emission::Outcome::Inspecting(emission::Inspecting::Inspected(emission::PublicationInspection {
             workspace: workspace_named("absent"),
             publication_identity_option: None,
             publication_manifest_option: None,
-        }));
+        })));
         assert!(matches!(daemon.recover_one(&first), Some(wire::Output::Refused(wire::Refusal::NotReady))));
         assert_unchanged!();
 
-        daemon.effects.replies.push_back(emission::Output::Inspected(emission::PublicationInspection {
+        daemon.effects.replies.push_back(emission::Outcome::Inspecting(emission::Inspecting::Inspected(emission::PublicationInspection {
             workspace: first.clone(),
             publication_identity_option: Some(emission::PublicationIdentity {
                 generation_id: wire::GenerationId("wrong".into()),
                 publication_revision: first_publication.intended_publication.0,
             }),
             publication_manifest_option: None,
-        }));
+        })));
         assert!(matches!(
             daemon.recover_one(&first),
             Some(wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace, .. }))) if workspace == first
         ));
         assert_unchanged!();
 
-        daemon.effects.replies.push_back(emission::Output::Inspected(exact_inspection(first.clone(), &first_publication)));
+        daemon.effects.replies.push_back(emission::Outcome::Inspecting(emission::Inspecting::Inspected(exact_inspection(first.clone(), &first_publication))));
         assert!(matches!(
             daemon.recover_one(&first),
             Some(wire::Output::Furnished(wire::FurnishedWorkspace { workspace, .. })) if workspace == first
@@ -2199,18 +2203,18 @@ mod tests {
         assert_eq!(daemon.core.pending_intent(&second), expected_second.as_ref());
 
         daemon.effects.replies.extend([
-            emission::Output::Inspected(emission::PublicationInspection {
+            emission::Outcome::Inspecting(emission::Inspecting::Inspected(emission::PublicationInspection {
                 workspace: second.clone(),
                 publication_identity_option: None,
                 publication_manifest_option: None,
-            }),
-            emission::Output::Published(emission::PublicationState {
+            })),
+            emission::Outcome::Publishing(emission::Publishing::Published(emission::PublicationState {
                 workspace: second.clone(),
                 publication_identity: emission::PublicationIdentity {
                     generation_id: second_publication.generation_id,
                     publication_revision: second_publication.intended_publication.0,
                 },
-            }),
+            })),
         ]);
         assert!(matches!(
             daemon.recover_one(&second),
@@ -2227,8 +2231,8 @@ mod tests {
         image.configuration.subscriber_capacity_option = Some(SubscriberCapacity(2));
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -2242,8 +2246,8 @@ mod tests {
         .unwrap();
         register(&mut daemon);
         daemon.effects.replies.extend([
-            emission::Output::Snapshotted(other_snapshot("other-one", "same")),
-            emission::Output::Snapshotted(other_snapshot("other-one", "same")),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "same"))),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "same"))),
         ]);
         assert!(matches!(
             daemon.handle(PublicCall {
@@ -2261,20 +2265,20 @@ mod tests {
         let other = daemon.subscribe(peer_owner("client")).unwrap();
 
         daemon.effects.replies.extend([
-            emission::Output::Snapshotted(snapshot("one", "one")),
-            emission::Output::Snapshotted(other_snapshot("other-two", "same")),
-            emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+            emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-two", "same"))),
+            emission::Outcome::Publishing(emission::Publishing::Refused(
                 emission::PublicationRefusal {
                     workspace: workspace(),
                     publication_operation: emission::PublicationOperation::StagingGeneration,
                     publication_evidence: emission::PublicationEvidence::PermissionDenied,
                 },
             )),
-            emission::Output::Inspected(emission::PublicationInspection {
+            emission::Outcome::Inspecting(emission::Inspecting::Inspected(emission::PublicationInspection {
                 workspace: workspace(),
                 publication_identity_option: None,
                 publication_manifest_option: None,
-            }),
+            })),
         ]);
         daemon.observe_repositories();
         let failures = daemon.drain(owned.id).unwrap();
@@ -2345,8 +2349,8 @@ mod tests {
     fn cross_owner_cannot_replace_workspace() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -2385,8 +2389,8 @@ mod tests {
     fn cleanup_failure_is_separate_and_retried_under_current_policy() {
         let effects = FakeEffects {
             replies: [
-                emission::Output::Snapshotted(snapshot("one", "one")),
-                emission::Output::Snapshotted(snapshot("one", "one")),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
             ]
             .into(),
             publish_from_query: true,
@@ -2431,7 +2435,7 @@ mod tests {
         daemon
             .effects
             .replies
-            .push_back(emission::Output::Snapshotted(snapshot("one", "one")));
+            .push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))));
         daemon.observe_repositories();
         assert!(daemon.memory.cleanup_maintenance.is_empty());
         assert!(daemon.memory.workspaces[0].furnished_workspace_option.is_some());
@@ -2493,8 +2497,10 @@ impl<E: EmissionPort> Daemon<E, BeliefMatrix> {
     }
 }
 
+/// The lane to the paired translator: one attempt sent, and what the lane
+/// answers, the attempt's outcome or the lane's own failure.
 pub trait EmissionPort {
-    fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAttemptOutcome;
+    fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer;
 }
 
 impl Configuration {
@@ -2706,15 +2712,23 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         }
     }
 
-    fn emit_effect(&mut self, query: emission::Input) -> emission::Output {
+    /// One emission carried to the translator under the configuration as it
+    /// stands, answered by its own outcome, or by its refusal when the
+    /// translator did not answer it under that configuration.
+    fn emit_effect<Effect: Carried>(&mut self, effect: Effect) -> Effect::Outcome {
         let revision = self.memory.configuration.configuration_revision;
         let attempt = emission::EmissionAttempt {
             configuration_revision: revision,
             translator_configuration: self.memory.configuration.translator_configuration(),
-            input: query.clone(),
+            emission: effect.clone().carried(),
         };
-        let outcome = self.effects.emit(attempt);
-        if outcome.configuration_revision == revision { outcome.output } else { emission_mismatch(&query) }
+        match self.effects.emit(attempt) {
+            emission::EmissionAnswer::Attempted(attempted) if attempted.configuration_revision == revision => {
+                Effect::answered(attempted.outcome).unwrap_or_else(|| effect.unanswered(Unanswered::OtherOutcome))
+            }
+            emission::EmissionAnswer::Attempted(_) => effect.unanswered(Unanswered::OtherRevision),
+            emission::EmissionAnswer::LaneFailed(failure) => effect.unanswered(Unanswered::LaneFailed(failure)),
+        }
     }
 
     pub fn handle(&mut self, call: PublicCall) -> wire::Output {
@@ -2914,16 +2928,16 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             })
             .collect();
         for (repository, old_revision) in repositories {
-            match self.emit_effect(emission::Input::Snapshot(repository.clone()))
+            match self.emit_effect(repository.clone())
             {
-                emission::Output::Snapshotted(snapshot)
+                emission::Snapshotting::Snapshotted(snapshot)
                     if snapshot.repository != repository => self
                         .watch_failures
                         .push(watch_unavailable(repository, Some(old_revision))),
-                emission::Output::Snapshotted(snapshot)
+                emission::Snapshotting::Snapshotted(snapshot)
                     if snapshot.source_revision == old_revision => {}
-                emission::Output::Snapshotted(snapshot) => self.apply_snapshot(snapshot),
-                emission::Output::EmissionRefused(emission::EmissionRefusal::Source(source))
+                emission::Snapshotting::Snapshotted(snapshot) => self.apply_snapshot(snapshot),
+                emission::Snapshotting::Refused(source)
                     if source.repository == repository =>
                 {
                     let failure = map_source(source, wire::SourceOperation::Watching);
@@ -2993,13 +3007,14 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
         }
-        let first = match self.emit_effect(emission::Input::Snapshot(repository.clone()))
+        let first = match self.emit_effect(repository.clone())
         {
-            emission::Output::Snapshotted(snapshot) if snapshot.repository == repository => snapshot,
-            emission::Output::EmissionRefused(emission::EmissionRefusal::Source(refusal))
-                if refusal.repository == repository =>
-            {
-                return wire::Output::Refused(map_emission(emission::EmissionRefusal::Source(refusal)));
+            emission::Snapshotting::Snapshotted(snapshot) if snapshot.repository == repository => snapshot,
+            emission::Snapshotting::Refused(refusal) if refusal.repository == repository => {
+                return wire::Output::Refused(wire::Refusal::Source(map_source(
+                    refusal,
+                    wire::SourceOperation::Snapshotting,
+                )));
             }
             _ => return wire::Output::Refused(wire::Refusal::NotReady),
         };
@@ -3009,7 +3024,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
         };
         self.refurnish_changed_workspaces(change);
         // Immediate next observation closes the register/watch handoff window.
-        if let emission::Output::Snapshotted(next) = self.emit_effect(emission::Input::Snapshot(repository.clone()))
+        if let emission::Snapshotting::Snapshotted(next) = self.emit_effect(repository.clone())
         {
             if next.repository == repository && next.source_revision != first.source_revision {
                 self.apply_snapshot(next);
@@ -3138,8 +3153,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
 
     fn publish(&mut self, publication: emission::Publication) -> wire::Output {
         let requested_workspace = publication.workspace.clone();
-        match self.emit_effect(emission::Input::Publish(publication)) {
-            emission::Output::Published(state) if state.workspace == requested_workspace => {
+        match self.emit_effect(publication) {
+            emission::Publishing::Published(state) if state.workspace == requested_workspace => {
                 let furnished = match self.core.complete_publication(&state) {
                     Ok(furnished) => furnished,
                     Err(_) => return wire::Output::Refused(file_refusal(state.workspace)),
@@ -3190,10 +3205,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 self.clean_after_success(&furnished);
                 wire::Output::Furnished(furnished)
             }
-            emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(refusal))
-                if refusal.workspace == requested_workspace =>
-            {
-                wire::Output::Refused(map_emission(emission::EmissionRefusal::PublicationFailed(refusal)))
+            emission::Publishing::Refused(refusal) if refusal.workspace == requested_workspace => {
+                wire::Output::Refused(file_refusal(refusal.workspace))
             }
             _ => wire::Output::Refused(wire::Refusal::NotReady),
         }
@@ -3282,8 +3295,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
             },
             layout: stored.layout,
         };
-        match self.emit_effect(emission::Input::Clean(request)) {
-            emission::Output::Cleaned(state)
+        match self.emit_effect(request) {
+            emission::Cleaning::Cleaned(state)
                 if state.workspace == maintenance.workspace
                     && state.publication_identity.generation_id == maintenance.generation_id
                     && state.publication_identity.publication_revision == maintenance.publication_revision =>
@@ -3302,7 +3315,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                     self.memory = previous;
                 }
             }
-            emission::Output::CleanupRefused(file_failure)
+            emission::Cleaning::Refused(file_failure)
                 if file_failure.workspace == maintenance.workspace
                     && file_failure.file_operation == wire::FileOperation::Cleaning =>
             {
@@ -3319,18 +3332,16 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
 
     fn recover_one(&mut self, workspace: &wire::Workspace) -> Option<wire::Output> {
         let stored = self.workspace(workspace)?.clone();
-        let response = self.emit_effect(emission::Input::InspectPublication(
-            emission::InspectionRequest {
-                workspace: workspace.clone(),
-                publication_identity: emission::PublicationIdentity {
-                    generation_id: stored.publication_option.as_ref()?.generation_id.clone(),
-                    publication_revision: stored.publication_option.as_ref()?.intended_publication.0,
-                },
-                layout: stored.layout.clone(),
+        let response = self.emit_effect(emission::InspectionRequest {
+            workspace: workspace.clone(),
+            publication_identity: emission::PublicationIdentity {
+                generation_id: stored.publication_option.as_ref()?.generation_id.clone(),
+                publication_revision: stored.publication_option.as_ref()?.intended_publication.0,
             },
-        ));
+            layout: stored.layout.clone(),
+        });
         match response {
-            emission::Output::Inspected(inspection) if inspection.workspace == *workspace => {
+            emission::Inspecting::Inspected(inspection) if inspection.workspace == *workspace => {
                 match self.core.recover_publication(&inspection) {
                     Ok(RecoveryOutcome::Finalized(furnished)) => {
                         let previous = self.memory.clone();
@@ -3376,10 +3387,8 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                     Err(_) => Some(wire::Output::Refused(file_refusal(workspace.clone()))),
                 }
             }
-            emission::Output::EmissionRefused(emission::EmissionRefusal::PublicationFailed(refusal))
-                if refusal.workspace == *workspace =>
-            {
-                Some(wire::Output::Refused(map_emission(emission::EmissionRefusal::PublicationFailed(refusal))))
+            emission::Inspecting::Refused(refusal) if refusal.workspace == *workspace => {
+                Some(wire::Output::Refused(file_refusal(refusal.workspace)))
             }
             _ => Some(wire::Output::Refused(wire::Refusal::NotReady)),
         }

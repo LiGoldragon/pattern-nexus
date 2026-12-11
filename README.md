@@ -56,9 +56,14 @@ compare-and-set. `Configured` returns the resulting coherent revision. At its
 first start the translator applies its deployment through the Nexus, from
 revision 0; a Nexus that already holds it is left as it is.
 
-`emission.ethos` temporarily uses a `Signal` root because Ethos Zero does not
-yet emit an `Emission` root; it declares only the Nexus-to-translator effect
-contract.
+`emission.ethos` is the Nexus-to-translator effect contract, an `Emission`
+root: four emissions (Snapshot, Publish, InspectPublication, Clean), each
+paired with its own outcome, what was done or the emission's own refusal.
+Ethos Zero generates `Emission`, `Outcome` and `Emittable` from it; the
+translator does each emission in its own `Emittable` (`FileEmission`), and the
+Nexus carries each one over the emission lane (`crates/daemon/src/carried.rs`),
+answering an emission its translator did not answer with that emission's
+refusal.
 
 ## Nix and proof
 

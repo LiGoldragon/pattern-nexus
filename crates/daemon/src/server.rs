@@ -33,8 +33,8 @@ pub type SocketPaths = nexus_serving::SocketPaths<BeliefNexus>;
 pub type PublicConnection = nexus_serving::PublicConnection<Dispatcher>;
 
 /// The emission lane to the paired translator. A failed lane is answered as
-/// the effect's own refusal, as the Nexus answers any effect it could not see
-/// done.
+/// the lane's failure, which the Nexus answers as the effect's own refusal,
+/// as it answers any effect it could not see done ([`crate::carried`]).
 pub struct SocketEmission {
     lane: EmissionLane,
     admission: ValidAdmission,
@@ -50,49 +50,12 @@ impl SocketEmission {
 }
 
 impl EmissionPort for SocketEmission {
-    fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAttemptOutcome {
-        match self.lane.emit::<_, emission::EmissionAnswer>(
+    fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer {
+        self.lane.emit::<_, emission::EmissionAnswer>(
             &attempt,
             self.admission.deadline,
             self.admission.frame_capacity,
-        ) {
-            emission::EmissionAnswer::Attempted(outcome) => outcome,
-            emission::EmissionAnswer::LaneFailed(_) => emission::EmissionAttemptOutcome {
-                configuration_revision: attempt.configuration_revision,
-                output: emission_failure(&attempt.input),
-            },
-        }
-    }
-}
-
-fn emission_failure(input: &emission::Input) -> emission::Output {
-    match input {
-        emission::Input::Snapshot(repository) => emission::Output::EmissionRefused(
-            emission::EmissionRefusal::Source(emission::SourceRefusal {
-                repository: repository.clone(),
-                source_operation: emission::SourceOperation::ReadingMain,
-                source_evidence: emission::SourceEvidence::MainUnavailable,
-            }),
-        ),
-        emission::Input::Publish(value) => emission::Output::EmissionRefused(
-            emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
-                workspace: value.workspace.clone(),
-                publication_operation: emission::PublicationOperation::StagingGeneration,
-                publication_evidence: emission::PublicationEvidence::PermissionDenied,
-            }),
-        ),
-        emission::Input::InspectPublication(value) => emission::Output::EmissionRefused(
-            emission::EmissionRefusal::PublicationFailed(emission::PublicationRefusal {
-                workspace: value.workspace.clone(),
-                publication_operation: emission::PublicationOperation::InspectingPointer,
-                publication_evidence: emission::PublicationEvidence::PermissionDenied,
-            }),
-        ),
-        emission::Input::Clean(value) => emission::Output::CleanupRefused(wire::FileFailure {
-            workspace: value.workspace.clone(),
-            file_operation: wire::FileOperation::Cleaning,
-            file_evidence: wire::FileEvidence::PermissionDenied,
-        }),
+        )
     }
 }
 

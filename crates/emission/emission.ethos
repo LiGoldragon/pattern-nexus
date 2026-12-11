@@ -1,5 +1,4 @@
-; Emission is represented as a Signal root until ethos-zero supports Emission.
-Signal
+Emission
 [ :signal_belief_nexus:[ Harness ModuleName Placement Repository RepositoryState Workspace RelativePath
                           SourceRevision PublicationRevision GenerationId Diagnostic FileFailure ]
   :meta_signal_belief_nexus:[ Layout RetentionPolicy ConfigurationRevision TranslatorConfiguration ]
@@ -8,14 +7,12 @@ Signal
   Publish.Publication                                 ;   or atomically replace one owned publication
   InspectPublication.InspectionRequest                ;   or observe owned recovery evidence
   Clean.CleanupRequest ]                              ;   or remove proven-owned superseded generations
-[ Snapshotted.SourceSnapshot                          ; outcomes
-  Published.PublicationState
-  Inspected.PublicationInspection
-  Cleaned.CleanupState
-  CleanupRefused.FileFailure
-  EmissionRefused.EmissionRefusal ]
-[ EmissionAttempt.{ ConfigurationRevision TranslatorConfiguration Input } ; one immutable attempt snapshot
-  EmissionAttemptOutcome.{ ConfigurationRevision Output } ; response revision equals its attempt
+[ Snapshotting                                        ; outcomes, the n-th the n-th emission's:
+  Publishing                                          ;   each what was done, or the emission's own refusal
+  Inspecting
+  Cleaning ]
+[ EmissionAttempt.{ ConfigurationRevision TranslatorConfiguration Emission } ; one immutable attempt snapshot
+  EmissionAttemptOutcome.{ ConfigurationRevision Outcome } ; response revision equals its attempt
   EmissionAnswer.[ Attempted.EmissionAttemptOutcome   ; what the emission lane answers: the attempt's outcome
                    LaneFailed.LaneFailure ]           ;   or the lane's failure, apart from every outcome
   Content.String                                      ; types
@@ -63,4 +60,7 @@ Signal
                          PermissionDenied
                          Translator.Diagnostic ]
   PublicationRefusal.{ Workspace PublicationOperation PublicationEvidence }
-  EmissionRefusal.[ Source.SourceRefusal PublicationFailed.PublicationRefusal ] ]
+  Snapshotting.[ Snapshotted.SourceSnapshot Refused.SourceRefusal ]
+  Publishing.[ Published.PublicationState Refused.PublicationRefusal ]
+  Inspecting.[ Inspected.PublicationInspection Refused.PublicationRefusal ]
+  Cleaning.[ Cleaned.CleanupState Refused.FileFailure ] ]

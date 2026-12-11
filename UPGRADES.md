@@ -1,5 +1,21 @@
 # Upgrades
 
+## 1.4.0 to 1.4.1 — the emission contract is an Emission root
+
+`crates/emission/emission.ethos` is an `Emission` root, no longer a `Signal`
+root standing in for one (guuc 115). Each emission's outcome holds what was
+done or the emission's own refusal: `Snapshotting`, `Publishing`,
+`Inspecting`, `Cleaning`, in place of one `Output` whose refusals
+(`EmissionRefused`, `CleanupRefused`) paired with no emission. The
+translator does each emission in its own `Emittable<FileEmission>`, and
+`Executing` is the one place an `Emission` becomes its call. The Nexus
+carries each emission through `Carried` and answers one its translator did
+not answer, its lane failed or answered under another revision or with
+another emission's outcome, by that emission's refusal with a `Translator`
+diagnostic; a failed lane is no longer reported as `MainUnavailable` or
+`PermissionDenied`. The emission lane's frames change; the Nexus and its
+translator are one release. The Matrix format is unchanged.
+
 ## 1.3.0 to 1.4.0 — the Matrix is a matrix-engine store
 
 The Nexus keeps its Matrix through matrix-engine (5cae50a, 0.20.1) in

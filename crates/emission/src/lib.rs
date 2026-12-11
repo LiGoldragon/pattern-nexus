@@ -13,14 +13,14 @@ extern crate alloc;
 pub struct EmissionAttempt {
     pub configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
     pub translator_configuration: meta_signal_belief_nexus::TranslatorConfiguration,
-    pub input: Input,
+    pub emission: Emission,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
 pub struct EmissionAttemptOutcome {
     pub configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
-    pub output: Output,
+    pub outcome: Outcome,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -280,14 +280,35 @@ pub struct PublicationRefusal {
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
-pub enum EmissionRefusal {
-    Source(SourceRefusal),
-    PublicationFailed(PublicationRefusal),
+pub enum Snapshotting {
+    Snapshotted(SourceSnapshot),
+    Refused(SourceRefusal),
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
-pub enum Input {
+pub enum Publishing {
+    Published(PublicationState),
+    Refused(PublicationRefusal),
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub enum Inspecting {
+    Inspected(PublicationInspection),
+    Refused(PublicationRefusal),
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub enum Cleaning {
+    Cleaned(CleanupState),
+    Refused(signal_belief_nexus::FileFailure),
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub enum Emission {
     Snapshot(signal_belief_nexus::Repository),
     Publish(Publication),
     InspectPublication(InspectionRequest),
@@ -296,69 +317,36 @@ pub enum Input {
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
-pub enum Output {
-    Snapshotted(SourceSnapshot),
-    Published(PublicationState),
-    Inspected(PublicationInspection),
-    Cleaned(CleanupState),
-    CleanupRefused(signal_belief_nexus::FileFailure),
-    EmissionRefused(EmissionRefusal),
+pub enum Outcome {
+    Snapshotting(Snapshotting),
+    Publishing(Publishing),
+    Inspecting(Inspecting),
+    Cleaning(Cleaning),
 }
 #[rustfmt::skip]
-#[allow(clippy::result_large_err, clippy::ptr_arg, clippy::borrowed_box)]
-pub trait Answering {
-    fn snapshot(
-        &self,
-        repository: &signal_belief_nexus::Repository,
-    ) -> core::result::Result<SourceSnapshot, Output>;
-    fn publish(
-        &self,
-        publication: &Publication,
-    ) -> core::result::Result<PublicationState, Output>;
-    fn inspect_publication(
-        &self,
-        inspection_request: &InspectionRequest,
-    ) -> core::result::Result<PublicationInspection, Output>;
-    fn clean(
-        &self,
-        cleanup_request: &CleanupRequest,
-    ) -> core::result::Result<CleanupState, Output>;
+pub trait Emitted {
+    type Outcome;
 }
 #[rustfmt::skip]
-pub trait Answerable {
-    type Answer;
-    fn answer<Nexus: Answering>(&self, nexus: &Nexus) -> Self::Answer;
+pub trait Emittable<Translator>: Emitted {
+    fn emit(&self, translator: &Translator) -> Self::Outcome;
 }
 #[rustfmt::skip]
-impl Answerable for Input {
-    type Answer = Output;
-    fn answer<Nexus: Answering>(&self, nexus: &Nexus) -> Output {
-        match self {
-            Input::Snapshot(carried) => {
-                nexus
-                    .snapshot(carried)
-                    .map_or_else(|refusal| refusal, Output::Snapshotted)
-            }
-            Input::Publish(carried) => {
-                nexus.publish(carried).map_or_else(|refusal| refusal, Output::Published)
-            }
-            Input::InspectPublication(carried) => {
-                nexus
-                    .inspect_publication(carried)
-                    .map_or_else(|refusal| refusal, Output::Inspected)
-            }
-            Input::Clean(carried) => {
-                nexus.clean(carried).map_or_else(|refusal| refusal, Output::Cleaned)
-            }
-        }
-    }
+impl Emitted for signal_belief_nexus::Repository {
+    type Outcome = Snapshotting;
 }
-pub const ETHOS: &str = include_str!("../emission.ethos");
-
-impl signal::Contracted for Input {
-    const CONTRACT_SOURCE: &'static str = ETHOS;
+#[rustfmt::skip]
+impl Emitted for Publication {
+    type Outcome = Publishing;
 }
-
+#[rustfmt::skip]
+impl Emitted for InspectionRequest {
+    type Outcome = Inspecting;
+}
+#[rustfmt::skip]
+impl Emitted for CleanupRequest {
+    type Outcome = Cleaning;
+}
 /// An emission whose lane failed is answered by its own variant, apart from
 /// every outcome the translator observed doing the attempt.
 impl nexus_exchange::LaneFailing for EmissionAnswer {
@@ -381,8 +369,9 @@ use std::process::Command;
 ///
 /// The executable is supplied configuration. Each publication carries the
 /// coherent retention policy selected by the Nexus. The Nexus sends only
-/// typed `Input` values and never observes command lines or paths
-/// that have not passed through this boundary.
+/// typed `Emission` values and never observes command lines or paths
+/// that have not passed through this boundary. Each emission is one call,
+/// its `Emittable` below.
 #[derive(Clone, Debug)]
 pub struct FileEmission {
     git_executable: PathBuf,
@@ -394,21 +383,6 @@ impl FileEmission {
         Ok(Self { git_executable })
     }
 
-    pub fn execute(&self, query: Input) -> Output {
-        match query {
-            Input::Snapshot(repository) => self.snapshot(repository),
-            Input::Publish(publication) => self.publish(publication),
-            Input::InspectPublication(request) => self.inspect(request),
-            Input::Clean(request) => self.clean(request),
-        }
-    }
-
-    fn snapshot(&self, repository: signal_belief_nexus::Repository) -> Output {
-        match self.snapshot_result(repository.clone()) {
-            Ok(snapshot) => Output::Snapshotted(snapshot),
-            Err(refusal) => Output::EmissionRefused(EmissionRefusal::Source(refusal)),
-        }
-    }
 
     fn snapshot_result(
         &self,
@@ -536,13 +510,6 @@ impl FileEmission {
         }
     }
 
-    fn publish(&self, publication: Publication) -> Output {
-        match self.publish_result(&publication) {
-            Ok(state) => Output::Published(state),
-            Err(refusal) => Output::EmissionRefused(EmissionRefusal::PublicationFailed(refusal)),
-        }
-    }
-
     fn publish_result(&self, publication: &Publication) -> Result<PublicationState, PublicationRefusal> {
         let workspace = PathBuf::from(&((publication.workspace.0).0));
         let operation = PublicationOperation::StagingGeneration;
@@ -597,40 +564,89 @@ impl FileEmission {
         })
     }
 
-    fn inspect(&self, request: InspectionRequest) -> Output {
-        let workspace = PathBuf::from(&((request.workspace.0).0));
-        let paths = match PublicationPaths::new(&workspace, &request.layout) {
-            Ok(paths) => paths,
-            Err(evidence) => return Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
-                workspace: request.workspace,
-                publication_operation: PublicationOperation::InspectingPointer,
-                publication_evidence: evidence,
-            })),
-        };
-        if let Err(refusal) = paths.resolve_publication(&request.publication_identity, &request.workspace) {
-            return Output::EmissionRefused(EmissionRefusal::PublicationFailed(refusal));
+}
+
+/// What the translator does with the emission it is sent: the one call that
+/// emission makes, its outcome answered in the emission's own place.
+pub trait Executing {
+    fn execute(&self, emission: Emission) -> Outcome;
+}
+
+impl Executing for FileEmission {
+    fn execute(&self, emission: Emission) -> Outcome {
+        match emission {
+            Emission::Snapshot(repository) => Outcome::Snapshotting(repository.emit(self)),
+            Emission::Publish(publication) => Outcome::Publishing(publication.emit(self)),
+            Emission::InspectPublication(request) => Outcome::Inspecting(request.emit(self)),
+            Emission::Clean(request) => Outcome::Cleaning(request.emit(self)),
         }
-        match paths.inspect_untrusted(&request.workspace) {
-            Ok((pointer, manifest)) => Output::Inspected(PublicationInspection {
-                workspace: request.workspace,
+    }
+}
+
+/// Reads one repository's committed main as it stands.
+impl Emittable<FileEmission> for signal_belief_nexus::Repository {
+    fn emit(&self, files: &FileEmission) -> Snapshotting {
+        match files.snapshot_result(self.clone()) {
+            Ok(snapshot) => Snapshotting::Snapshotted(snapshot),
+            Err(refusal) => Snapshotting::Refused(refusal),
+        }
+    }
+}
+
+/// Replaces one owned publication atomically.
+impl Emittable<FileEmission> for Publication {
+    fn emit(&self, files: &FileEmission) -> Publishing {
+        match files.publish_result(self) {
+            Ok(state) => Publishing::Published(state),
+            Err(refusal) => Publishing::Refused(refusal),
+        }
+    }
+}
+
+/// Observes one workspace's publication pointer and manifest, untrusted.
+impl Emittable<FileEmission> for InspectionRequest {
+    fn emit(&self, _files: &FileEmission) -> Inspecting {
+        let refused = |publication_evidence| {
+            Inspecting::Refused(PublicationRefusal {
+                workspace: self.workspace.clone(),
+                publication_operation: PublicationOperation::InspectingPointer,
+                publication_evidence,
+            })
+        };
+        let workspace = PathBuf::from(&((self.workspace.0).0));
+        let paths = match PublicationPaths::new(&workspace, &self.layout) {
+            Ok(paths) => paths,
+            Err(evidence) => return refused(evidence),
+        };
+        if let Err(refusal) = paths.resolve_publication(&self.publication_identity, &self.workspace) {
+            return Inspecting::Refused(refusal);
+        }
+        match paths.inspect_untrusted(&self.workspace) {
+            Ok((pointer, manifest)) => Inspecting::Inspected(PublicationInspection {
+                workspace: self.workspace.clone(),
                 publication_identity_option: pointer,
                 publication_manifest_option: manifest,
             }),
-            Err(refusal) => Output::EmissionRefused(EmissionRefusal::PublicationFailed(refusal)),
+            Err(refusal) => Inspecting::Refused(refusal),
         }
     }
+}
 
-    fn clean(&self, request: CleanupRequest) -> Output {
-        let workspace = PathBuf::from(&((request.workspace.0).0));
-        let paths = match PublicationPaths::new(&workspace, &request.layout) {
+/// Removes one proven-owned superseded generation, idempotently.
+impl Emittable<FileEmission> for CleanupRequest {
+    fn emit(&self, _files: &FileEmission) -> Cleaning {
+        let workspace = PathBuf::from(&((self.workspace.0).0));
+        let paths = match PublicationPaths::new(&workspace, &self.layout) {
             Ok(paths) => paths,
-            Err(evidence) => return Output::CleanupRefused(cleanup_failure(&request.workspace, evidence)),
+            Err(evidence) => return Cleaning::Refused(cleanup_failure(&self.workspace, evidence)),
         };
-        match paths.cleanup(&request.publication_identity, &request.workspace) {
-            Ok(cleanup_outcome) => Output::Cleaned(CleanupState {
-                workspace: request.workspace, publication_identity: request.publication_identity, cleanup_outcome,
+        match paths.cleanup(&self.publication_identity, &self.workspace) {
+            Ok(cleanup_outcome) => Cleaning::Cleaned(CleanupState {
+                workspace: self.workspace.clone(),
+                publication_identity: self.publication_identity.clone(),
+                cleanup_outcome,
             }),
-            Err(evidence) => Output::CleanupRefused(cleanup_failure(&request.workspace, evidence)),
+            Err(evidence) => Cleaning::Refused(cleanup_failure(&self.workspace, evidence)),
         }
     }
 }
@@ -1298,14 +1314,14 @@ mod tests {
             missing_modules: MissingModules(vec![ModuleName { kind: Kind::Vision, subject: Subject("missing".into()), version: signal_belief_nexus::Version(0) }]),
             retention_policy: meta_signal_belief_nexus::RetentionPolicy::KeepAll,
         };
-        let query = Input::Publish(publication);
+        let query = Emission::Publish(publication);
         let archived = query.signalize().expect("archive emission");
-        assert_eq!(Signal::<Input>::from(archived.bytes().to_vec()).restore().unwrap(), query);
+        assert_eq!(Signal::<Emission>::from(archived.bytes().to_vec()).restore().unwrap(), query);
     }
 
     #[test]
     fn inspection_returns_pointer_and_manifest_as_separate_recovery_evidence() {
-        let response = Output::Inspected(PublicationInspection {
+        let response = Outcome::Inspecting(Inspecting::Inspected(PublicationInspection {
             workspace: Workspace(WorkspacePath("/tmp/work".into())),
             publication_identity_option: Some(PublicationIdentity { generation_id: GenerationId("sha256:generation".into()), publication_revision: PublicationRevision(4) }),
             publication_manifest_option: Some(PublicationManifest {
@@ -1315,9 +1331,9 @@ mod tests {
                 found_modules: FoundModules(vec![]),
                 missing_modules: MissingModules(vec![]),
             }),
-        });
+        }));
         let archived = response.signalize().expect("archive inspection");
-        assert_eq!(Signal::<Output>::from(archived.bytes().to_vec()).restore().unwrap(), response);
+        assert_eq!(Signal::<Outcome>::from(archived.bytes().to_vec()).restore().unwrap(), response);
     }
 
     #[test]
@@ -1330,10 +1346,13 @@ mod tests {
             }
         }
 
-        fn assert_operation(response: Output, expected: PublicationOperation) {
+        fn assert_operation(response: Outcome, expected: PublicationOperation) {
             assert!(matches!(
                 response,
-                Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
+                Outcome::Publishing(Publishing::Refused(PublicationRefusal {
+                    publication_operation,
+                    ..
+                })) | Outcome::Inspecting(Inspecting::Refused(PublicationRefusal {
                     publication_operation,
                     ..
                 })) if publication_operation == expected
@@ -1353,9 +1372,9 @@ mod tests {
                 }
                 let publication = publication(workspace.path(), "requested", None, 1, "instructions", vec![]);
                 let response = if publish {
-                    emission.execute(Input::Publish(publication))
+                    emission.execute(Emission::Publish(publication))
                 } else {
-                    emission.execute(Input::InspectPublication(request(&publication)))
+                    emission.execute(Emission::InspectPublication(request(&publication)))
                 };
                 assert_operation(response, PublicationOperation::InspectingPointer);
             }
@@ -1370,9 +1389,9 @@ mod tests {
                 symlink("generations/broken", workspace.path().join(".belief/current")).unwrap();
                 let publication = publication(workspace.path(), "requested", None, 1, "instructions", vec![]);
                 let response = if publish {
-                    emission.execute(Input::Publish(publication))
+                    emission.execute(Emission::Publish(publication))
                 } else {
-                    emission.execute(Input::InspectPublication(request(&publication)))
+                    emission.execute(Emission::InspectPublication(request(&publication)))
                 };
                 assert_operation(response, PublicationOperation::InspectingManifest);
             }
@@ -1380,14 +1399,14 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         let publication = publication(workspace.path(), "valid", None, 1, "instructions", vec![]);
-        assert!(matches!(emission.execute(Input::Publish(publication.clone())), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(publication.clone())), Outcome::Publishing(Publishing::Published(_))));
         assert!(matches!(
-            emission.execute(Input::InspectPublication(request(&publication))),
-            Output::Inspected(PublicationInspection {
+            emission.execute(Emission::InspectPublication(request(&publication))),
+            Outcome::Inspecting(Inspecting::Inspected(PublicationInspection {
                 publication_identity_option: Some(_),
                 publication_manifest_option: Some(_),
                 ..
-            })
+            }))
         ));
     }
 
@@ -1406,9 +1425,9 @@ mod tests {
             }
             let before = filesystem_tree(workspace.path());
 
-            assert!(matches!(emission.execute(Input::Publish(publication(
+            assert!(matches!(emission.execute(Emission::Publish(publication(
                 workspace.path(), "requested", None, 1, "instructions", vec![]
-            ))), Output::EmissionRefused(EmissionRefusal::PublicationFailed(_))));
+            ))), Outcome::Publishing(Publishing::Refused(_))));
             assert_eq!(filesystem_tree(workspace.path()), before);
         }
 
@@ -1422,9 +1441,9 @@ mod tests {
             symlink("generations/broken", workspace.path().join(".belief/current")).unwrap();
             let before = filesystem_tree(workspace.path());
 
-            assert!(matches!(emission.execute(Input::Publish(publication(
+            assert!(matches!(emission.execute(Emission::Publish(publication(
                 workspace.path(), "requested", None, 1, "instructions", vec![]
-            ))), Output::EmissionRefused(EmissionRefusal::PublicationFailed(_))));
+            ))), Outcome::Publishing(Publishing::Refused(_))));
             assert_eq!(filesystem_tree(workspace.path()), before);
         }
 
@@ -1432,18 +1451,18 @@ mod tests {
         let prior = publication(workspace.path(), "prior", None, 1, "prior", vec![]);
         install_legacy(&prior, true);
         let before = filesystem_tree(workspace.path());
-        assert!(matches!(emission.execute(Input::Publish(publication(
+        assert!(matches!(emission.execute(Emission::Publish(publication(
             workspace.path(), "requested", None, 2, "instructions", vec![]
-        ))), Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
+        ))), Outcome::Publishing(Publishing::Refused(PublicationRefusal {
             publication_evidence: PublicationEvidence::PriorRevisionMismatch(_),
             ..
         }))));
         assert_eq!(filesystem_tree(workspace.path()), before);
 
         let workspace = tempfile::tempdir().unwrap();
-        assert!(matches!(emission.execute(Input::Publish(publication(
+        assert!(matches!(emission.execute(Emission::Publish(publication(
             workspace.path(), "valid", None, 1, "instructions", vec![]
-        ))), Output::Published(_)));
+        ))), Outcome::Publishing(Publishing::Published(_))));
         assert!(workspace.path().join(".belief/generations").is_dir());
         assert!(workspace.path().join(".codex").is_dir());
         assert!(workspace.path().join(".agents").is_dir());
@@ -1465,8 +1484,8 @@ mod tests {
             let requested = publication(workspace.path(), "requested", None, 1, "instructions", vec![]);
 
             assert!(matches!(
-                emission.execute(Input::Publish(requested.clone())),
-                Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
+                emission.execute(Emission::Publish(requested.clone())),
+                Outcome::Publishing(Publishing::Refused(PublicationRefusal {
                     workspace: refused_workspace,
                     publication_operation: PublicationOperation::InspectingManifest,
                     publication_evidence: PublicationEvidence::ManifestMismatch,
@@ -1480,15 +1499,15 @@ mod tests {
         let candidate = workspace.path().join(".belief/generations")
             .join(publication_component_for("requested", 1));
         write_publication_directory(&requested, &candidate);
-        assert!(matches!(emission.execute(Input::Publish(requested)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(requested)), Outcome::Publishing(Publishing::Published(_))));
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(),
             PathBuf::from("generations").join(publication_component_for("requested", 1)));
 
         let workspace = tempfile::tempdir().unwrap();
         let invalid = publication(workspace.path(), "../invalid", None, 1, "instructions", vec![]);
         assert!(matches!(
-            emission.execute(Input::Publish(invalid)),
-            Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
+            emission.execute(Emission::Publish(invalid)),
+            Outcome::Publishing(Publishing::Refused(PublicationRefusal {
                 publication_operation: PublicationOperation::StagingGeneration,
                 ..
             }))
@@ -1513,8 +1532,8 @@ mod tests {
         fs::write(repository.path().join("vision/nexus/0.md"), "working tree\n").unwrap();
 
         let emission = FileEmission::new(PathBuf::from("git")).unwrap();
-        let response = emission.execute(Input::Snapshot(Repository(RepositoryPath(repository.path().to_string_lossy().into_owned()))));
-        let Output::Snapshotted(snapshot) = response else { panic!("snapshot refused: {response:?}") };
+        let response = emission.execute(Emission::Snapshot(Repository(RepositoryPath(repository.path().to_string_lossy().into_owned()))));
+        let Outcome::Snapshotting(Snapshotting::Snapshotted(snapshot)) = response else { panic!("snapshot refused: {response:?}") };
         assert!(is_git_object_id(&snapshot.source_revision.0));
         assert_eq!(snapshot.module_source_vector.len(), 1);
         assert_eq!(snapshot.module_source_vector[0].content.0, "committed\n");
@@ -1538,8 +1557,8 @@ mod tests {
         for root in [committed.path(), unborn.path()] {
             let repository = Repository(RepositoryPath(root.to_string_lossy().into_owned()));
             assert!(matches!(
-                emission.execute(Input::Snapshot(repository.clone())),
-                Output::EmissionRefused(EmissionRefusal::Source(SourceRefusal {
+                emission.execute(Emission::Snapshot(repository.clone())),
+                Outcome::Snapshotting(Snapshotting::Refused(SourceRefusal {
                     repository: refused,
                     source_operation: SourceOperation::ReadingMain,
                     source_evidence: SourceEvidence::MainUnavailable,
@@ -1551,8 +1570,8 @@ mod tests {
         let missing_git = committed.path().join("missing-git-executable");
         let emission = FileEmission::new(missing_git.clone()).unwrap();
         assert!(matches!(
-            emission.execute(Input::Snapshot(repository.clone())),
-            Output::EmissionRefused(EmissionRefusal::Source(SourceRefusal {
+            emission.execute(Emission::Snapshot(repository.clone())),
+            Outcome::Snapshotting(Snapshotting::Refused(SourceRefusal {
                 repository: refused,
                 source_operation: SourceOperation::ReadingMain,
                 source_evidence: SourceEvidence::Translator(signal_belief_nexus::Diagnostic {
@@ -1579,7 +1598,7 @@ mod tests {
             "first instructions",
             vec![SkillFile { relative_path: RelativePath("nexus/SKILL.md".into()), content: Content("first skill".into()) }],
         );
-        assert!(matches!(emission.execute(Input::Publish(first)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(first)), Outcome::Publishing(Publishing::Published(_))));
         let first_component = publication_component_for("generation-one", 1);
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), PathBuf::from("generations").join(&first_component));
         assert_eq!(fs::read_link(workspace.path().join(".agents/skills")).unwrap(), PathBuf::from("../.belief/current/skills"));
@@ -1593,22 +1612,22 @@ mod tests {
             workspace.path(), "generation-invalid", Some(1), 2, "invalid",
             vec![SkillFile { relative_path: RelativePath("../escape".into()), content: Content("escape".into()) }],
         );
-        assert!(matches!(emission.execute(Input::Publish(invalid)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(invalid)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), PathBuf::from("generations").join(&first_component));
         assert!(!workspace.path().join(".belief/generations").join(publication_component_for("generation-invalid", 2)).exists());
 
         let second = publication(workspace.path(), "generation-two", Some(1), 2, "second instructions", vec![]);
-        assert!(matches!(emission.execute(Input::Publish(second)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(second)), Outcome::Publishing(Publishing::Published(_))));
         let second_component = publication_component_for("generation-two", 2);
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), PathBuf::from("generations").join(&second_component));
         assert_eq!(fs::read_to_string(workspace.path().join(".belief/generations").join(first_component).join("model-instructions.md")).unwrap(), "first instructions");
 
-        let inspected = emission.execute(Input::InspectPublication(InspectionRequest {
+        let inspected = emission.execute(Emission::InspectPublication(InspectionRequest {
             workspace: Workspace(WorkspacePath(workspace.path().to_string_lossy().into_owned())),
             publication_identity: PublicationIdentity { generation_id: GenerationId("generation-two".into()), publication_revision: PublicationRevision(2) },
             layout: layout(),
         }));
-        let Output::Inspected(observed) = inspected else { panic!("inspection refused: {inspected:?}") };
+        let Outcome::Inspecting(Inspecting::Inspected(observed)) = inspected else { panic!("inspection refused: {inspected:?}") };
         assert_eq!(observed.publication_identity_option.as_ref().unwrap().generation_id, GenerationId("generation-two".into()));
         let manifest = observed.publication_manifest_option.unwrap();
         assert_eq!(manifest.generation_id, GenerationId("generation-two".into()));
@@ -1628,7 +1647,7 @@ mod tests {
         );
         first.workspace_image.harness = signal_belief_nexus::Harness::Claude;
         first.workspace_image.layout = claude_layout();
-        assert!(matches!(emission.execute(Input::Publish(first)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(first)), Outcome::Publishing(Publishing::Published(_))));
         assert_eq!(fs::read_link(workspace.path().join("CLAUDE.md")).unwrap(), workspace.path().join(".belief/current/CLAUDE.md"));
         assert_eq!(fs::read_link(workspace.path().join(".claude/skills")).unwrap(), workspace.path().join(".belief/current/skills"));
         assert_eq!(fs::read_to_string(workspace.path().join("CLAUDE.md")).unwrap(), "claude instructions");
@@ -1640,7 +1659,7 @@ mod tests {
         let mut refused = publication(foreign.path(), "claude-one", None, 1, "ours", vec![]);
         refused.workspace_image.harness = signal_belief_nexus::Harness::Claude;
         refused.workspace_image.layout = claude_layout();
-        assert!(matches!(emission.execute(Input::Publish(refused)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(refused)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_to_string(foreign.path().join("CLAUDE.md")).unwrap(), "foreign");
         assert!(!foreign.path().join(".belief/current").exists());
 
@@ -1650,7 +1669,7 @@ mod tests {
         let mut refused = publication(foreign_skills.path(), "claude-one", None, 1, "ours", vec![]);
         refused.workspace_image.harness = signal_belief_nexus::Harness::Claude;
         refused.workspace_image.layout = claude_layout();
-        assert!(matches!(emission.execute(Input::Publish(refused)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(refused)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_to_string(foreign_skills.path().join(".claude/skills/keep")).unwrap(), "foreign");
     }
 
@@ -1661,16 +1680,16 @@ mod tests {
         let regular = tempfile::tempdir().unwrap();
         fs::create_dir_all(regular.path().join(".belief")).unwrap();
         fs::write(regular.path().join(".belief/current"), "foreign").unwrap();
-        let response = emission.execute(Input::Publish(publication(regular.path(), "one", None, 1, "instructions", vec![])));
-        assert!(matches!(response, Output::EmissionRefused(_)));
+        let response = emission.execute(Emission::Publish(publication(regular.path(), "one", None, 1, "instructions", vec![])));
+        assert!(matches!(response, Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_to_string(regular.path().join(".belief/current")).unwrap(), "foreign");
 
         let linked = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         fs::create_dir_all(linked.path().join(".belief")).unwrap();
         symlink(outside.path(), linked.path().join(".belief/current")).unwrap();
-        let response = emission.execute(Input::Publish(publication(linked.path(), "one", None, 1, "instructions", vec![])));
-        assert!(matches!(response, Output::EmissionRefused(_)));
+        let response = emission.execute(Emission::Publish(publication(linked.path(), "one", None, 1, "instructions", vec![])));
+        assert!(matches!(response, Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_link(linked.path().join(".belief/current")).unwrap(), outside.path());
 
         for existing in [
@@ -1681,8 +1700,8 @@ mod tests {
             let workspace = tempfile::tempdir().unwrap();
             fs::create_dir_all(workspace.path().join(".codex")).unwrap();
             fs::write(workspace.path().join(".codex/config.toml"), existing).unwrap();
-            let response = emission.execute(Input::Publish(publication(workspace.path(), "one", None, 1, "instructions", vec![])));
-            assert!(matches!(response, Output::EmissionRefused(_)));
+            let response = emission.execute(Emission::Publish(publication(workspace.path(), "one", None, 1, "instructions", vec![])));
+            assert!(matches!(response, Outcome::Publishing(Publishing::Refused(_))));
             assert_eq!(fs::read_to_string(workspace.path().join(".codex/config.toml")).unwrap(), existing);
             assert!(!workspace.path().join(".belief/current").exists());
         }
@@ -1695,7 +1714,7 @@ mod tests {
         let unrelated = "model = \"gpt-test\" # keep comment\n[nested]\narray = [1, 2, 3]\ninline = { answer = 42 }\n";
         fs::write(workspace.path().join(".codex/config.toml"), unrelated).unwrap();
         let emission = FileEmission::new(PathBuf::from("git")).unwrap();
-        assert!(matches!(emission.execute(Input::Publish(publication(workspace.path(), "one", None, 1, "instructions", vec![]))), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(publication(workspace.path(), "one", None, 1, "instructions", vec![]))), Outcome::Publishing(Publishing::Published(_))));
         let rendered = fs::read_to_string(workspace.path().join(".codex/config.toml")).unwrap();
         assert!(rendered.contains("model = \"gpt-test\" # keep comment\n"));
         assert!(rendered.contains("[nested]\narray = [1, 2, 3]\ninline = { answer = 42 }\n"));
@@ -1711,16 +1730,16 @@ mod tests {
         let occupied = tempfile::tempdir().unwrap();
         fs::create_dir_all(occupied.path().join(".agents/skills")).unwrap();
         fs::write(occupied.path().join(".agents/skills/unrelated"), "keep").unwrap();
-        let response = emission.execute(Input::Publish(publication(occupied.path(), "generation", None, 1, "instructions", vec![])));
-        assert!(matches!(response, Output::EmissionRefused(_)));
+        let response = emission.execute(Emission::Publish(publication(occupied.path(), "generation", None, 1, "instructions", vec![])));
+        assert!(matches!(response, Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_to_string(occupied.path().join(".agents/skills/unrelated")).unwrap(), "keep");
         assert!(!occupied.path().join(".belief/current").exists());
 
         let linked = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         symlink(outside.path(), linked.path().join(".belief")).unwrap();
-        let response = emission.execute(Input::Publish(publication(linked.path(), "generation", None, 1, "instructions", vec![])));
-        assert!(matches!(response, Output::EmissionRefused(_)));
+        let response = emission.execute(Emission::Publish(publication(linked.path(), "generation", None, 1, "instructions", vec![])));
+        assert!(matches!(response, Outcome::Publishing(Publishing::Refused(_))));
         assert!(!outside.path().join("current").exists());
     }
 
@@ -1729,27 +1748,27 @@ mod tests {
         let emission = FileEmission::new(PathBuf::from("git")).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let first = publication(workspace.path(), "first", None, 1, "first", vec![]);
-        assert!(matches!(emission.execute(Input::Publish(first)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(first)), Outcome::Publishing(Publishing::Published(_))));
         let second = publication(workspace.path(), "second", Some(1), 2, "second", vec![]);
-        assert!(matches!(emission.execute(Input::Publish(second)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(second)), Outcome::Publishing(Publishing::Published(_))));
 
         let request = CleanupRequest {
             workspace: Workspace(WorkspacePath(workspace.path().to_string_lossy().into_owned())),
             publication_identity: PublicationIdentity { generation_id: GenerationId("first".into()), publication_revision: PublicationRevision(1) }, layout: layout(),
         };
-        assert!(matches!(emission.execute(Input::Clean(request.clone())), Output::Cleaned(CleanupState {
+        assert!(matches!(emission.execute(Emission::Clean(request.clone())), Outcome::Cleaning(Cleaning::Cleaned(CleanupState {
             cleanup_outcome: CleanupOutcome::Removed, ..
-        })));
-        assert!(matches!(emission.execute(Input::Clean(request)), Output::Cleaned(CleanupState {
+        }))));
+        assert!(matches!(emission.execute(Emission::Clean(request)), Outcome::Cleaning(Cleaning::Cleaned(CleanupState {
             cleanup_outcome: CleanupOutcome::AlreadyAbsent, ..
-        })));
+        }))));
         let current = CleanupRequest {
             workspace: Workspace(WorkspacePath(workspace.path().to_string_lossy().into_owned())),
             publication_identity: PublicationIdentity { generation_id: GenerationId("second".into()), publication_revision: PublicationRevision(2) }, layout: layout(),
         };
-        assert!(matches!(emission.execute(Input::Clean(current)), Output::CleanupRefused(signal_belief_nexus::FileFailure {
+        assert!(matches!(emission.execute(Emission::Clean(current)), Outcome::Cleaning(Cleaning::Refused(signal_belief_nexus::FileFailure {
             file_operation: signal_belief_nexus::FileOperation::Cleaning, ..
-        })));
+        }))));
         assert!(workspace.path().join(".belief/generations").join(publication_component_for("second", 2)).is_dir());
     }
 
@@ -1760,20 +1779,20 @@ mod tests {
         let first = publication(workspace.path(), "g", None, 1, "same", vec![]);
         let legacy = install_legacy(&first, true);
         let second = publication(workspace.path(), "g", Some(1), 2, "same", vec![]);
-        let response = emission.execute(Input::Publish(second));
-        assert!(matches!(response, Output::Published(PublicationState {
+        let response = emission.execute(Emission::Publish(second));
+        assert!(matches!(response, Outcome::Publishing(Publishing::Published(PublicationState {
             publication_identity: PublicationIdentity { generation_id: GenerationId(ref value), publication_revision: PublicationRevision(2) }, ..
-        }) if value == "g"));
+        })) if value == "g"));
         let current = fs::read_link(workspace.path().join(".belief/current")).unwrap();
         assert_eq!(current, PathBuf::from("generations").join(publication_component_for("g", 2)));
         assert!(legacy.is_dir());
 
-        let cleaned = emission.execute(Input::Clean(CleanupRequest {
+        let cleaned = emission.execute(Emission::Clean(CleanupRequest {
             workspace: Workspace(WorkspacePath(workspace.path().to_string_lossy().into_owned())),
             publication_identity: PublicationIdentity { generation_id: GenerationId("g".into()), publication_revision: PublicationRevision(1) },
             layout: layout(),
         }));
-        assert!(matches!(cleaned, Output::Cleaned(CleanupState { cleanup_outcome: CleanupOutcome::Removed, .. })));
+        assert!(matches!(cleaned, Outcome::Cleaning(Cleaning::Cleaned(CleanupState { cleanup_outcome: CleanupOutcome::Removed, .. }))));
         assert!(!legacy.exists());
         assert!(workspace.path().join(".belief/generations").join(publication_component_for("g", 2)).is_dir());
     }
@@ -1787,7 +1806,7 @@ mod tests {
         let pending = publication(workspace.path(), "same", Some(1), 2, "same", vec![]);
         let legacy = install_legacy(&pending, false);
         let before = fs::metadata(&legacy).unwrap().modified().unwrap();
-        assert!(matches!(emission.execute(Input::Publish(pending)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(pending)), Outcome::Publishing(Publishing::Published(_))));
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), PathBuf::from("generations/same"));
         assert_eq!(fs::metadata(&legacy).unwrap().modified().unwrap(), before);
         assert!(!workspace.path().join(".belief/generations").join(publication_component_for("same", 2)).exists());
@@ -1804,7 +1823,7 @@ mod tests {
         let canonical = workspace.path().join(".belief/generations").join(publication_component_for("g", 2));
         write_publication_directory(&requested, &canonical);
         let before = fs::read_link(workspace.path().join(".belief/current")).unwrap();
-        assert!(matches!(emission.execute(Input::Publish(requested)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(requested)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), before);
     }
 
@@ -1819,7 +1838,7 @@ mod tests {
         install_legacy(&occupied, false);
         let before = fs::read_link(workspace.path().join(".belief/current")).unwrap();
         let requested = publication(workspace.path(), "g", Some(1), 2, "same", vec![]);
-        assert!(matches!(emission.execute(Input::Publish(requested)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(requested)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), before);
     }
 
@@ -1831,7 +1850,7 @@ mod tests {
         let canonical = workspace.path().join(".belief/generations").join(publication_component_for("g", 1));
         fs::create_dir_all(&canonical).unwrap();
         fs::write(canonical.join("manifest.signal"), b"invalid").unwrap();
-        assert!(matches!(emission.execute(Input::Publish(requested)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(requested)), Outcome::Publishing(Publishing::Refused(_))));
         assert!(!workspace.path().join(".belief/current").exists());
         assert!(!workspace.path().join(".agents/skills").exists());
         assert!(!workspace.path().join(".codex/config.toml").exists());
@@ -1847,7 +1866,7 @@ mod tests {
 
         let fresh = tempfile::tempdir().unwrap();
         let refused = publication(fresh.path(), "duplicate", None, 1, "instructions", duplicate_skills.clone());
-        assert!(matches!(emission.execute(Input::Publish(refused)), Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
+        assert!(matches!(emission.execute(Emission::Publish(refused)), Outcome::Publishing(Publishing::Refused(PublicationRefusal {
             publication_operation: PublicationOperation::StagingGeneration,
             publication_evidence: PublicationEvidence::PermissionDenied,
             ..
@@ -1860,7 +1879,7 @@ mod tests {
         fs::write(existing.path().join(".codex/config.toml"), settings).unwrap();
         fs::write(existing.path().join("keep"), b"foreign").unwrap();
         let refused = publication(existing.path(), "duplicate", None, 1, "instructions", duplicate_skills);
-        assert!(matches!(emission.execute(Input::Publish(refused)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(refused)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read(existing.path().join(".codex/config.toml")).unwrap(), settings);
         assert_eq!(fs::read(existing.path().join("keep")).unwrap(), b"foreign");
         assert!(!existing.path().join(".belief").exists());
@@ -1871,7 +1890,7 @@ mod tests {
             SkillFile { relative_path: RelativePath("first/SKILL.md".into()), content: Content("first".into()) },
             SkillFile { relative_path: RelativePath("second/SKILL.md".into()), content: Content("second".into()) },
         ]);
-        assert!(matches!(emission.execute(Input::Publish(valid)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(valid)), Outcome::Publishing(Publishing::Published(_))));
         assert_eq!(fs::read_to_string(distinct.path().join(".agents/skills/first/SKILL.md")).unwrap(), "first");
         assert_eq!(fs::read_to_string(distinct.path().join(".agents/skills/second/SKILL.md")).unwrap(), "second");
     }
@@ -1887,7 +1906,7 @@ mod tests {
             let refused = publication(workspace.path(), generation, None, 1, "instructions", paths.into_iter().map(|path|
                 SkillFile { relative_path: RelativePath(path.into()), content: Content(path.into()) }
             ).collect());
-            assert!(matches!(emission.execute(Input::Publish(refused)), Output::EmissionRefused(EmissionRefusal::PublicationFailed(PublicationRefusal {
+            assert!(matches!(emission.execute(Emission::Publish(refused)), Outcome::Publishing(Publishing::Refused(PublicationRefusal {
                 publication_operation: PublicationOperation::StagingGeneration,
                 publication_evidence: PublicationEvidence::PermissionDenied,
                 ..
@@ -1904,7 +1923,7 @@ mod tests {
             SkillFile { relative_path: RelativePath("witness".into()), content: Content("file".into()) },
             SkillFile { relative_path: RelativePath("witness/SKILL.md".into()), content: Content("nested".into()) },
         ]);
-        assert!(matches!(emission.execute(Input::Publish(refused)), Output::EmissionRefused(_)));
+        assert!(matches!(emission.execute(Emission::Publish(refused)), Outcome::Publishing(Publishing::Refused(_))));
         assert_eq!(fs::read(existing.path().join(".codex/config.toml")).unwrap(), settings);
         assert_eq!(fs::read(existing.path().join("keep")).unwrap(), b"foreign");
         assert!(!existing.path().join(".belief").exists());
@@ -1937,7 +1956,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let publication = publication(workspace.path(), "publication-2-67", None, 1, "legacy", vec![]);
         let legacy = install_legacy(&publication, false);
-        assert!(matches!(emission.execute(Input::Publish(publication)), Output::Published(_)));
+        assert!(matches!(emission.execute(Emission::Publish(publication)), Outcome::Publishing(Publishing::Published(_))));
         assert_eq!(fs::read_link(workspace.path().join(".belief/current")).unwrap(), PathBuf::from("generations/publication-2-67"));
         assert!(legacy.is_dir());
     }

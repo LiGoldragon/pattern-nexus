@@ -113,7 +113,7 @@ fn loaded_image(path: &Path) -> Option<MemoryImage> {
 struct NoEmission;
 
 impl EmissionPort for NoEmission {
-    fn emit(&mut self, _: emission::EmissionAttempt) -> emission::EmissionAttemptOutcome {
+    fn emit(&mut self, _: emission::EmissionAttempt) -> emission::EmissionAnswer {
         unreachable!("startup emits nothing")
     }
 }

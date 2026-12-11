@@ -4,7 +4,7 @@
 use crate::configuration::TranslatorConfiguration;
 use crate::generated::ConfigurationFault;
 use emission_belief_nexus as emission;
-use emission_belief_nexus::FileEmission;
+use emission_belief_nexus::{Executing as _, FileEmission};
 use nexus_exchange::{LaneFailure, LaneFault};
 
 /// One emission attempt, answered.
@@ -45,7 +45,7 @@ impl Executing for emission::EmissionAttempt {
             FileEmission::new(std::path::PathBuf::from(git)).map_err(ConfigurationFault)?;
         Ok(emission::EmissionAttemptOutcome {
             configuration_revision: self.configuration_revision,
-            output: executor.execute(self.input),
+            outcome: executor.execute(self.emission),
         })
     }
 }
@@ -57,8 +57,8 @@ mod tests {
     use meta_signal_belief_nexus as meta;
     use signal_belief_nexus as public;
 
-    fn missing_repository() -> emission::Input {
-        emission::Input::Snapshot(public::Repository(public::RepositoryPath(
+    fn missing_repository() -> emission::Emission {
+        emission::Emission::Snapshot(public::Repository(public::RepositoryPath(
             "/definitely/missing".into(),
         )))
     }
@@ -68,13 +68,16 @@ mod tests {
         let attempt = emission::EmissionAttempt {
             configuration_revision: meta::ConfigurationRevision(7),
             translator_configuration: snapshot_for_test(7),
-            input: missing_repository(),
+            emission: missing_repository(),
         };
         let emission::EmissionAnswer::Attempted(outcome) = attempt.attempted() else {
             panic!("a coherent attempt is attempted");
         };
         assert_eq!(outcome.configuration_revision, meta::ConfigurationRevision(7));
-        assert!(matches!(outcome.output, emission::Output::EmissionRefused(_)));
+        assert!(matches!(
+            outcome.outcome,
+            emission::Outcome::Snapshotting(emission::Snapshotting::Refused(_))
+        ));
     }
 
     #[test]
@@ -82,7 +85,7 @@ mod tests {
         let attempt = emission::EmissionAttempt {
             configuration_revision: meta::ConfigurationRevision(8),
             translator_configuration: snapshot_for_test(7),
-            input: missing_repository(),
+            emission: missing_repository(),
         };
         assert!(matches!(
             attempt.attempted(),
