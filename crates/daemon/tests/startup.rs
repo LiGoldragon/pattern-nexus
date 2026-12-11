@@ -97,7 +97,7 @@ fn stored_image(path: &Path) -> MemoryImage {
             retention_policy: meta::RetentionPolicy::KeepAll,
             git_executable_option: None,
         },
-        repositories: Vec::new(),
+        sources: Vec::new(),
         workspaces: Vec::new(),
         cleanup_maintenance: Vec::new(),
         next_event_sequence: 1,

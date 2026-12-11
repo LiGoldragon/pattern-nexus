@@ -1,11 +1,17 @@
 # belief-nexus
 
-Belief Nexus version 1 registers belief repositories, resolves typed module
+Belief Nexus version 1 registers module sources, resolves typed module
 names, and atomically furnishes Codex and Claude workspaces. Its ordinary and
 meta contracts live in `signal-belief-nexus` and
 `meta-signal-belief-nexus`.
 
-A registered repository is read at its committed `refs/heads/main`. `Resolve`
+`Register.Repository./example/modules` reads committed `refs/heads/main` and
+watches that repository. `Register.Directory./example/modules` reads the files
+as they stand, records the snapshot, and installs no watch. Register the
+directory again to read edits; it has no Git revision and does not send change
+notifications. If several sources hold the same name, resolution is ambiguous.
+
+`Resolve`
 returns found and missing names; missing is partial success. `Furnish` returns
 `FurnishedPaths { SystemPromptPath, SkillsPath }`. A module can declare exact
 frontmatter `placement: system` or `placement: on-demand`; otherwise the

@@ -55,7 +55,7 @@ pub struct AbsolutePath(pub alloc::string::String);
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub struct ModuleSource {
+pub struct ModuleFile {
     pub module_name: signal_belief_nexus::ModuleName,
     pub relative_path: signal_belief_nexus::RelativePath,
     pub placement_option: core::option::Option<signal_belief_nexus::Placement>,
@@ -67,10 +67,19 @@ pub struct ModuleSource {
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
+pub enum SourceState {
+    Repository(signal_belief_nexus::RepositoryState),
+    Directory(signal_belief_nexus::Path),
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
 pub struct SourceSnapshot {
-    pub repository: signal_belief_nexus::Repository,
-    pub source_revision: signal_belief_nexus::SourceRevision,
-    pub module_source_vector: alloc::vec::Vec<ModuleSource>,
+    pub source_state: SourceState,
+    pub module_file_vector: alloc::vec::Vec<ModuleFile>,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -287,12 +296,23 @@ pub struct InvalidModule {
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
+pub struct Unreadable_Data {
+    pub path: signal_belief_nexus::Path,
+    pub string: alloc::string::String,
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
 pub enum SourceEvidence {
     NotRepository,
     MainUnavailable,
     RevisionUnavailable,
     InvalidModule(InvalidModule),
     Translator(signal_belief_nexus::Diagnostic),
+    Unreadable(Unreadable_Data),
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -301,7 +321,7 @@ pub enum SourceEvidence {
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
 pub struct SourceRefusal {
-    pub repository: signal_belief_nexus::Repository,
+    pub module_source: signal_belief_nexus::ModuleSource,
     pub source_operation: SourceOperation,
     pub source_evidence: SourceEvidence,
 }
@@ -432,7 +452,7 @@ pub enum Cleaning {
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
 pub enum Emission {
-    Snapshot(signal_belief_nexus::Repository),
+    Snapshot(signal_belief_nexus::ModuleSource),
     Publish(Publication),
     InspectPublication(InspectionRequest),
     Clean(CleanupRequest),
@@ -458,7 +478,7 @@ pub trait Emittable<Translator>: Emitted {
     fn emit(&self, translator: &Translator) -> Self::Outcome;
 }
 #[rustfmt::skip]
-impl Emitted for signal_belief_nexus::Repository {
+impl Emitted for signal_belief_nexus::ModuleSource {
     type Outcome = Snapshotting;
 }
 #[rustfmt::skip]
@@ -506,31 +526,50 @@ impl TryFrom<PathBuf> for FileEmission {
     }
 }
 
-/// A file emission reading one repository's committed main.
+use signal_belief_nexus as wire;
+
+pub trait SourceIdentifying {
+    fn module_source(&self) -> wire::ModuleSource;
+    fn repository_state(&self) -> Option<&wire::RepositoryState>;
+}
+
+impl SourceIdentifying for SourceState {
+    fn module_source(&self) -> wire::ModuleSource {
+        match self {
+            Self::Repository(state) => wire::ModuleSource::Repository(state.repository.0.clone()),
+            Self::Directory(path) => wire::ModuleSource::Directory(path.clone()),
+        }
+    }
+
+    fn repository_state(&self) -> Option<&wire::RepositoryState> {
+        match self { Self::Repository(state) => Some(state), Self::Directory(_) => None }
+    }
+}
+
 trait SourceReading {
-    /// Reads the repository's committed main as one snapshot, or refuses as the source does.
-    fn snapshot_result(
-        &self,
-        repository: signal_belief_nexus::Repository,
-    ) -> Result<SourceSnapshot, SourceRefusal>;
+    fn snapshot_result(&self, source: &wire::ModuleSource) -> Result<SourceSnapshot, SnapshotFailure>;
+    fn repository_snapshot(&self, path: &wire::Path) -> Result<SourceSnapshot, SnapshotFailure>;
 }
 
 impl SourceReading for FileEmission {
-    fn snapshot_result(
-        &self,
-        repository: signal_belief_nexus::Repository,
-    ) -> Result<SourceSnapshot, SourceRefusal> {
-        let root = PathBuf::from(&(repository.0).0);
+    fn snapshot_result(&self, source: &wire::ModuleSource) -> Result<SourceSnapshot, SnapshotFailure> {
+        match source {
+            wire::ModuleSource::Repository(path) => self.repository_snapshot(path),
+            wire::ModuleSource::Directory(path) => path.directory_snapshot()
+                .map_err(TreeRefusing::tree_refusal),
+        }
+    }
+
+    fn repository_snapshot(&self, path: &wire::Path) -> Result<SourceSnapshot, SnapshotFailure> {
+        let root = PathBuf::from(&path.0);
         if !root.is_dir() {
-            return Err(SourceRefusal {
-                repository,
+            return Err(SnapshotFailure {
                 source_operation: SourceOperation::ReadingMain,
                 source_evidence: SourceEvidence::NotRepository,
             });
         }
         if let Err(diagnostic) = self.git(&root, ["rev-parse", "--git-dir"]) {
-            return Err(SourceRefusal {
-                repository,
+            return Err(SnapshotFailure {
                 source_operation: SourceOperation::ReadingMain,
                 source_evidence: if diagnostic.exit_status_option.is_some() {
                     SourceEvidence::NotRepository
@@ -543,8 +582,7 @@ impl SourceReading for FileEmission {
         // Resolve the commit once. Every later read names this object, so a
         // concurrently moving main cannot braid two revisions into a snapshot.
         let revision = self.git(&root, ["rev-parse", "--verify", "refs/heads/main^{commit}"])
-            .map_err(|diagnostic| SourceRefusal {
-                repository: repository.clone(),
+            .map_err(|diagnostic| SnapshotFailure {
                 source_operation: SourceOperation::ReadingMain,
                 source_evidence: if diagnostic.exit_status_option.is_some() {
                     SourceEvidence::MainUnavailable
@@ -556,60 +594,131 @@ impl SourceReading for FileEmission {
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| value.is_git_object_id())
-            .ok_or_else(|| SourceRefusal {
-                repository: repository.clone(),
+            .ok_or(SnapshotFailure {
                 source_operation: SourceOperation::ReadingMain,
                 source_evidence: SourceEvidence::RevisionUnavailable,
             })?;
 
         let listing = self
             .git_bytes(&root, [OsStr::new("ls-tree"), OsStr::new("-r"), OsStr::new("-z"), OsStr::new("--name-only"), OsStr::new(&revision)])
-            .map_err(|diagnostic| SourceRefusal {
-                repository: repository.clone(),
+            .map_err(|diagnostic| SnapshotFailure {
                 source_operation: SourceOperation::ReadingTree,
                 source_evidence: SourceEvidence::Translator(diagnostic),
             })?;
-        let mut modules = Vec::new();
-        for raw in listing.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
-            let path = std::str::from_utf8(raw).map_err(|_| SourceRefusal {
-                repository: repository.clone(),
-                source_operation: SourceOperation::ReadingTree,
-                source_evidence: SourceEvidence::RevisionUnavailable,
-            })?;
-            let Some(module_name) = path.module_name_from_path() else { continue };
+        let paths = listing.split(|b| *b == 0).filter(|raw| !raw.is_empty())
+            .map(|raw| std::str::from_utf8(raw).map(str::to_owned).map_err(|_| SourceEvidence::RevisionUnavailable));
+        let modules = paths.read_modules(|path| {
             let object = format!("{revision}:{path}");
-            let content = self
-                .git_bytes(&root, [OsStr::new("show"), OsStr::new(&object)])
-                .map_err(|diagnostic| SourceRefusal {
-                    repository: repository.clone(),
-                    source_operation: SourceOperation::ReadingTree,
-                    source_evidence: SourceEvidence::Translator(diagnostic),
-                })?;
-            let content = String::from_utf8(content).map_err(|_| SourceRefusal {
-                repository: repository.clone(),
-                source_operation: SourceOperation::ReadingTree,
-                source_evidence: SourceEvidence::RevisionUnavailable,
-            })?;
-            let relative_path = signal_belief_nexus::RelativePath(path.into());
-            let placement_option = ModuleText::from(content.as_str()).placement_from_frontmatter(&module_name, &relative_path)
-                .map_err(|invalid| SourceRefusal {
-                    repository: repository.clone(),
-                    source_operation: SourceOperation::ReadingTree,
-                    source_evidence: SourceEvidence::InvalidModule(invalid),
-                })?;
-            modules.push(ModuleSource {
-                module_name,
-                relative_path,
-                placement_option,
-                content: Content(content),
-            });
-        }
-        modules.sort_by(|left, right| (left.relative_path.0).cmp(&right.relative_path.0));
+            let bytes = self.git_bytes(&root, [OsStr::new("show"), OsStr::new(&object)])
+                .map_err(SourceEvidence::Translator)?;
+            String::from_utf8(bytes).map_err(|_| SourceEvidence::RevisionUnavailable)
+        }).map_err(TreeRefusing::tree_refusal)?;
         Ok(SourceSnapshot {
-            repository,
-            source_revision: signal_belief_nexus::SourceRevision(revision),
-            module_source_vector: modules,
+            source_state: SourceState::Repository(wire::RepositoryState {
+                repository: wire::Repository(path.clone()), source_revision: wire::SourceRevision(revision),
+            }),
+            module_file_vector: modules,
         })
+    }
+}
+
+/// A reader reports its failed operation; the emission already names the source.
+#[derive(Debug)]
+struct SnapshotFailure {
+    source_operation: SourceOperation,
+    source_evidence: SourceEvidence,
+}
+
+trait TreeRefusing {
+    fn tree_refusal(self) -> SnapshotFailure;
+}
+
+impl TreeRefusing for SourceEvidence {
+    fn tree_refusal(self) -> SnapshotFailure {
+        SnapshotFailure { source_operation: SourceOperation::ReadingTree, source_evidence: self }
+    }
+}
+
+trait ModuleListing {
+    fn read_modules(self, read: impl FnMut(&str) -> Result<String, SourceEvidence>) -> Result<Vec<ModuleFile>, SourceEvidence>;
+}
+
+impl<I: Iterator<Item = Result<String, SourceEvidence>>> ModuleListing for I {
+    fn read_modules(self, mut read: impl FnMut(&str) -> Result<String, SourceEvidence>) -> Result<Vec<ModuleFile>, SourceEvidence> {
+        let mut modules = Vec::new();
+        for path in self {
+            let path = path?;
+            let Some(module_name) = path.module_name_from_path() else { continue };
+            let content = read(&path)?;
+            let relative_path = wire::RelativePath(path);
+            let placement_option = ModuleText::from(content.as_str()).placement_from_frontmatter(&module_name, &relative_path)
+                .map_err(SourceEvidence::InvalidModule)?;
+            modules.push(ModuleFile { module_name, relative_path, placement_option, content: Content(content) });
+        }
+        modules.sort_by(|a,b| a.relative_path.0.cmp(&b.relative_path.0));
+        Ok(modules)
+    }
+}
+
+trait DirectoryReading {
+    fn directory_snapshot(&self) -> Result<SourceSnapshot, SourceEvidence>;
+}
+
+impl DirectoryReading for wire::Path {
+    fn directory_snapshot(&self) -> Result<SourceSnapshot, SourceEvidence> {
+        let root = Path::new(&self.0);
+        let mut paths = Vec::new();
+        for kind in root.directory_entries()? {
+            if kind.file_name().to_str().and_then(ModuleKindReading::module_kind).is_none() || !kind.entry_type()?.is_dir() { continue; }
+            for subject in kind.path().directory_entries()? {
+                if !subject.entry_type()?.is_dir() { continue; }
+                for version in subject.path().directory_entries()? {
+                    let file = version.path();
+                    let relative = file.strip_prefix(root).expect("entry below its directory");
+                    if let Some(relative) = relative.to_str() {
+                        if version.entry_type()?.is_file() { paths.push(relative.to_owned()); }
+                    }
+                }
+            }
+        }
+        let modules = paths.into_iter().map(Ok).read_modules(|relative| {
+            let file = root.join(relative);
+            fs::read_to_string(&file).map_err(|e| file.unreadable(e))
+        })?;
+        Ok(SourceSnapshot { source_state: SourceState::Directory(self.clone()), module_file_vector: modules })
+    }
+}
+
+trait PathEvidencing {
+    fn unreadable(&self, error: std::io::Error) -> SourceEvidence;
+}
+
+impl PathEvidencing for Path {
+    fn unreadable(&self, error: std::io::Error) -> SourceEvidence {
+        SourceEvidence::Unreadable(Unreadable_Data { path: wire::Path(self.to_string_lossy().into_owned()), string: error.to_string() })
+    }
+}
+
+trait DirectoryListing {
+    fn directory_entries(&self) -> Result<Vec<fs::DirEntry>, SourceEvidence>;
+}
+
+impl DirectoryListing for Path {
+    fn directory_entries(&self) -> Result<Vec<fs::DirEntry>, SourceEvidence> {
+        let mut entries = fs::read_dir(self).map_err(|e| self.unreadable(e))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| self.unreadable(e))?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        Ok(entries)
+    }
+}
+
+trait EntryInspecting {
+    fn entry_type(&self) -> Result<fs::FileType, SourceEvidence>;
+}
+
+impl EntryInspecting for fs::DirEntry {
+    fn entry_type(&self) -> Result<fs::FileType, SourceEvidence> {
+        self.file_type().map_err(|e| self.path().unreadable(e))
     }
 }
 
@@ -735,12 +844,16 @@ impl Executing for FileEmission {
     }
 }
 
-/// Reads one repository's committed main as it stands.
-impl Emittable<FileEmission> for signal_belief_nexus::Repository {
+/// Reads the requested source, tagging any refusal with that source.
+impl Emittable<FileEmission> for wire::ModuleSource {
     fn emit(&self, files: &FileEmission) -> Snapshotting {
-        match files.snapshot_result(self.clone()) {
+        match files.snapshot_result(self) {
             Ok(snapshot) => Snapshotting::Snapshotted(snapshot),
-            Err(refusal) => Snapshotting::Refused(refusal),
+            Err(failure) => Snapshotting::Refused(SourceRefusal {
+                module_source: self.clone(),
+                source_operation: failure.source_operation,
+                source_evidence: failure.source_evidence,
+            }),
         }
     }
 }
@@ -1338,17 +1451,27 @@ trait ModulePathReading {
     fn module_name_from_path(&self) -> Option<signal_belief_nexus::ModuleName>;
 }
 
-impl ModulePathReading for str {
-    fn module_name_from_path(&self) -> Option<signal_belief_nexus::ModuleName> {
-        let mut parts = self.split('/');
-        let kind = match parts.next()? {
+trait ModuleKindReading {
+    fn module_kind(&self) -> Option<wire::Kind>;
+}
+
+impl ModuleKindReading for str {
+    fn module_kind(&self) -> Option<wire::Kind> {
+        Some(match self {
             "spirit" => signal_belief_nexus::Kind::Spirit,
             "intent" => signal_belief_nexus::Kind::Intent,
             "vision" => signal_belief_nexus::Kind::Vision,
             "knowledge" => signal_belief_nexus::Kind::Knowledge,
             "role" => signal_belief_nexus::Kind::Role,
             _ => return None,
-        };
+        })
+    }
+}
+
+impl ModulePathReading for str {
+    fn module_name_from_path(&self) -> Option<signal_belief_nexus::ModuleName> {
+        let mut parts = self.split('/');
+        let kind = parts.next()?.module_kind()?;
         // kind/subject/version.md: the version is the file's own name, a decimal
         // integer written as it is read back.
         let subject = parts.next()?;
@@ -1523,7 +1646,7 @@ mod tests {
     use signal::{ByteViewable, Restorable, Signal, Signalizable};
     use signal_belief_nexus::{
         GenerationId, Kind, ModuleName, PublicationRevision, RelativePath, Repository,
-        RepositoryPath, RepositoryState, SourceRevision, Subject, Workspace, WorkspacePath,
+        Path as SourcePath, RepositoryState, SourceRevision, Subject, Workspace, WorkspacePath,
     };
     use std::process::Command;
 
@@ -1559,7 +1682,7 @@ mod tests {
             intended_publication: IntendedPublication(PublicationRevision(intended)),
             workspace_image: WorkspaceImage { harness: signal_belief_nexus::Harness::Codex, layout: layout(), content: Content(instruction.into()), skill_file_vector: skills },
             repository_states: RepositoryStates(vec![RepositoryState {
-                repository: Repository(RepositoryPath("/source".into())),
+                repository: Repository(SourcePath("/source".into())),
                 source_revision: SourceRevision(format!("revision-{intended}")),
             }]),
             found_modules: FoundModules(vec![ModuleName { kind: Kind::Vision, subject: Subject("nexus".into()), version: signal_belief_nexus::Version(0) }]),
@@ -1853,13 +1976,40 @@ mod tests {
         fs::write(repository.path().join("vision/nexus/0.md"), "working tree\n").unwrap();
 
         let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
-        let response = emission.execute(Emission::Snapshot(Repository(RepositoryPath(repository.path().to_string_lossy().into_owned()))));
+        let response = emission.execute(Emission::Snapshot(wire::ModuleSource::Repository(SourcePath(repository.path().to_string_lossy().into_owned()))));
         let Outcome::Snapshotting(Snapshotting::Snapshotted(snapshot)) = response else { panic!("snapshot refused: {response:?}") };
-        assert!(snapshot.source_revision.0.is_git_object_id());
-        assert_eq!(snapshot.module_source_vector.len(), 1);
-        assert_eq!(snapshot.module_source_vector[0].content.0, "committed\n");
-        assert_eq!(snapshot.module_source_vector[0].relative_path.0, "vision/nexus/0.md");
-        assert_eq!(snapshot.module_source_vector[0].module_name.version, signal_belief_nexus::Version(0));
+        let directory = wire::ModuleSource::Directory(SourcePath(repository.path().to_string_lossy().into_owned()));
+        let current = emission.snapshot_result(&directory).unwrap();
+        assert_eq!(current.source_state.module_source(), directory);
+        assert!(current.source_state.repository_state().is_none());
+        assert_eq!(current.module_file_vector.len(), 1);
+        assert_eq!(current.module_file_vector[0].content.0, "working tree\n");
+        assert!(snapshot.source_state.repository_state().unwrap().source_revision.0.is_git_object_id());
+        assert_eq!(snapshot.module_file_vector.len(), 1);
+        assert_eq!(snapshot.module_file_vector[0].content.0, "committed\n");
+        assert_eq!(snapshot.module_file_vector[0].relative_path.0, "vision/nexus/0.md");
+        assert_eq!(snapshot.module_file_vector[0].module_name.version, signal_belief_nexus::Version(0));
+    }
+
+    #[test]
+    fn directory_reads_modules_without_git_and_reports_file_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let files = FileEmission::try_from(root.path().join("absent-git")).unwrap();
+        let source = wire::ModuleSource::Directory(SourcePath(root.path().to_string_lossy().into_owned()));
+        fs::create_dir_all(root.path().join("intent/example")).unwrap();
+        fs::write(root.path().join("intent/example/1.md"), "---\nplacement: system\n---\nbody").unwrap();
+        fs::write(root.path().join("intent/example/0.md"), "older").unwrap();
+        symlink(root.path(), root.path().join("intent/cycle")).unwrap();
+        let snapshot = files.snapshot_result(&source).unwrap();
+        let modules = snapshot.module_file_vector;
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0].module_name.version, wire::Version(0));
+        assert_eq!(modules[1].placement_option, Some(wire::Placement::SystemPrompt));
+        let broken = root.path().join("intent/example/2.md");
+        fs::write(&broken, [0xff]).unwrap();
+        assert!(matches!(source.emit(&files), Snapshotting::Refused(SourceRefusal {
+            module_source, source_evidence: SourceEvidence::Unreadable(Unreadable_Data { path, string }), ..
+        }) if module_source == source && path.0 == broken.to_string_lossy() && !string.is_empty()));
     }
 
     #[test]
@@ -1876,24 +2026,24 @@ mod tests {
         run_git(unborn.path(), &["init", "-b", "main"]);
         let emission = FileEmission::try_from(PathBuf::from("git")).unwrap();
         for root in [committed.path(), unborn.path()] {
-            let repository = Repository(RepositoryPath(root.to_string_lossy().into_owned()));
+            let repository = wire::ModuleSource::Repository(SourcePath(root.to_string_lossy().into_owned()));
             assert!(matches!(
                 emission.execute(Emission::Snapshot(repository.clone())),
                 Outcome::Snapshotting(Snapshotting::Refused(SourceRefusal {
-                    repository: refused,
+                    module_source: refused,
                     source_operation: SourceOperation::ReadingMain,
                     source_evidence: SourceEvidence::MainUnavailable,
                 })) if refused == repository
             ));
         }
 
-        let repository = Repository(RepositoryPath(committed.path().to_string_lossy().into_owned()));
+        let repository = wire::ModuleSource::Repository(SourcePath(committed.path().to_string_lossy().into_owned()));
         let missing_git = committed.path().join("missing-git-executable");
         let emission = FileEmission::try_from(missing_git.clone()).unwrap();
         assert!(matches!(
             emission.execute(Emission::Snapshot(repository.clone())),
             Outcome::Snapshotting(Snapshotting::Refused(SourceRefusal {
-                repository: refused,
+                module_source: refused,
                 source_operation: SourceOperation::ReadingMain,
                 source_evidence: SourceEvidence::Translator(signal_belief_nexus::Diagnostic {
                     executable_path,

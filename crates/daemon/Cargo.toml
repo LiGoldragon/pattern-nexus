@@ -1,6 +1,6 @@
 [package]
 name = "belief-nexus-daemon"
-version = "1.5.0"
+version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -28,6 +28,8 @@ nix = { version = "0.30", features = ["fs", "inotify", "socket", "user"] }
 rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 
 [dev-dependencies]
+# The 1.4 writer test constructs its meta Set with the original ordinary path type.
+signal-belief-nexus-0-8 = { package = "signal-belief-nexus", git = "https://github.com/LiGoldragon/signal-belief-nexus", rev = "5cef07c5329995411165590b461a3b297e6e2876", default-features = false }
 nexus-querying.workspace = true
 tempfile = "3"
 

@@ -16,18 +16,18 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "belief-nexus-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "emission-belief-nexus",
- "meta-signal-belief-nexus 1.5.0",
+ "meta-signal-belief-nexus 1.5.1",
  "sha2",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.9.0",
  "translator",
 ]
 
 [[package]]
 name = "belief-nexus-daemon"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "belief-nexus-core",
  "belief-nexus-wire",
@@ -36,7 +36,7 @@ dependencies = [
  "kameo",
  "matrix-engine",
  "meta-signal-belief-nexus 1.4.0",
- "meta-signal-belief-nexus 1.5.0",
+ "meta-signal-belief-nexus 1.5.1",
  "nexus",
  "nexus-exchange",
  "nexus-querying",
@@ -44,7 +44,8 @@ dependencies = [
  "nix",
  "rkyv",
  "signal",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.8.0",
+ "signal-belief-nexus 0.9.0",
  "tempfile",
  "tokio",
  "translator",
@@ -52,17 +53,17 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-translator"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "belief-nexus-wire",
  "datom-codec",
  "emission-belief-nexus",
- "meta-signal-belief-nexus 1.5.0",
+ "meta-signal-belief-nexus 1.5.1",
  "nix",
  "protos",
  "rkyv",
  "signal",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.9.0",
  "tempfile",
  "translator",
  "translator-client",
@@ -71,15 +72,15 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-wire"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "datom-codec",
- "meta-signal-belief-nexus 1.5.0",
+ "meta-signal-belief-nexus 1.5.1",
  "nexus-exchange",
  "protos",
  "rkyv",
  "signal",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.9.0",
  "translator",
 ]
 
@@ -249,14 +250,14 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emission-belief-nexus"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "datom-codec",
- "meta-signal-belief-nexus 1.5.0",
+ "meta-signal-belief-nexus 1.5.1",
  "protos",
  "rkyv",
  "signal",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.9.0",
  "tempfile",
  "toml_edit",
 ]
@@ -534,20 +535,20 @@ source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=d93125
 dependencies = [
  "rkyv",
  "signal",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.8.0",
  "translator",
 ]
 
 [[package]]
 name = "meta-signal-belief-nexus"
-version = "1.5.0"
-source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f#fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f"
+version = "1.5.1"
+source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=ab08bf50dc88eff4ec4f8d85f19d53842c46177a#ab08bf50dc88eff4ec4f8d85f19d53842c46177a"
 dependencies = [
  "datom-codec",
  "protos",
  "rkyv",
  "signal",
- "signal-belief-nexus",
+ "signal-belief-nexus 0.9.0",
  "translator",
 ]
 
@@ -863,6 +864,17 @@ dependencies = [
 name = "signal-belief-nexus"
 version = "0.8.0"
 source = "git+https://github.com/LiGoldragon/signal-belief-nexus?rev=5cef07c5329995411165590b461a3b297e6e2876#5cef07c5329995411165590b461a3b297e6e2876"
+dependencies = [
+ "nexus",
+ "rkyv",
+ "signal",
+ "translator",
+]
+
+[[package]]
+name = "signal-belief-nexus"
+version = "0.9.0"
+source = "git+https://github.com/LiGoldragon/signal-belief-nexus?rev=811459ff25600bfae291b9bf6d8606fff3f218e6#811459ff25600bfae291b9bf6d8606fff3f218e6"
 dependencies = [
  "datom-codec",
  "nexus",

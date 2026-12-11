@@ -1,9 +1,9 @@
 Emission
-[ :signal_belief_nexus:[ Harness ModuleName Placement Repository RepositoryState Workspace RelativePath
-                          SourceRevision PublicationRevision GenerationId Diagnostic FileFailure
+[ :signal_belief_nexus:[ Harness ModuleName Placement ModuleSource Path RepositoryState Workspace RelativePath
+                          PublicationRevision GenerationId Diagnostic FileFailure
                           ExecutablePath ]
   :meta_signal_belief_nexus:[ Layout RetentionPolicy ConfigurationRevision ] ] ; imports
-[ Snapshot.Repository                                 ; emissions: read one immutable main snapshot
+[ Snapshot.ModuleSource                                 ; emissions: read a repository main or current directory
   Publish.Publication                                 ;   or atomically replace one owned publication
   InspectPublication.InspectionRequest                ;   or observe owned recovery evidence
   Clean.CleanupRequest ]                              ;   or remove proven-owned superseded generations
@@ -16,8 +16,9 @@ Emission
   GitExecutable.ExecutablePath                        ; types: the Git the translator runs, carried in each attempt
   Content.String
   AbsolutePath.String
-  ModuleSource.{ ModuleName RelativePath Option<Placement> Content }
-  SourceSnapshot.{ Repository SourceRevision ⟦ ModuleSource ⟧ }
+  ModuleFile.{ ModuleName RelativePath Option<Placement> Content }
+  SourceState.[ Repository.RepositoryState Directory.Path ]
+  SourceSnapshot.{ SourceState ⟦ ModuleFile ⟧ }
   SkillFile.{ RelativePath Content }
   WorkspaceImage.{ Harness Layout Content ⟦ SkillFile ⟧ }
   RepositoryStates.⟦ RepositoryState ⟧
@@ -41,8 +42,8 @@ Emission
                           ReplacingPointer InspectingPointer InspectingManifest ]
   InvalidPlacement.[ Unknown.String NonScalar Duplicate ]
   InvalidModule.{ ModuleName RelativePath InvalidPlacement }
-  SourceEvidence.[ NotRepository MainUnavailable RevisionUnavailable InvalidModule Translator.Diagnostic ]
-  SourceRefusal.{ Repository SourceOperation SourceEvidence }
+  SourceEvidence.[ NotRepository MainUnavailable RevisionUnavailable InvalidModule Translator.Diagnostic Unreadable.{ Path String } ]
+  SourceRefusal.{ ModuleSource SourceOperation SourceEvidence }
   BoundaryRoot.AbsolutePath
   BoundaryCandidate.AbsolutePath
   BoundaryEvidence.{ BoundaryRoot BoundaryCandidate }

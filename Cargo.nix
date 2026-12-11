@@ -148,7 +148,7 @@ rec {
       };
       "belief-nexus-core" = rec {
         crateName = "belief-nexus-core";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/core; };
         libName = "belief_nexus_core";
@@ -159,7 +159,7 @@ rec {
           }
           {
             name = "meta-signal-belief-nexus";
-            packageId = "meta-signal-belief-nexus 1.5.0";
+            packageId = "meta-signal-belief-nexus 1.5.1";
             usesDefaultFeatures = false;
           }
           {
@@ -168,7 +168,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.9.0";
             usesDefaultFeatures = false;
           }
           {
@@ -182,7 +182,7 @@ rec {
       };
       "belief-nexus-daemon" = rec {
         crateName = "belief-nexus-daemon";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
         crateBin = [
           {
@@ -227,7 +227,7 @@ rec {
           }
           {
             name = "meta-signal-belief-nexus";
-            packageId = "meta-signal-belief-nexus 1.5.0";
+            packageId = "meta-signal-belief-nexus 1.5.1";
             usesDefaultFeatures = false;
           }
           {
@@ -263,7 +263,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.9.0";
             usesDefaultFeatures = false;
           }
           {
@@ -286,6 +286,12 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.8.0";
+            rename = "signal-belief-nexus-0-8";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "tempfile";
             packageId = "tempfile";
           }
@@ -294,7 +300,7 @@ rec {
       };
       "belief-nexus-translator" = rec {
         crateName = "belief-nexus-translator";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
         crateBin = [
           {
@@ -342,7 +348,7 @@ rec {
           }
           {
             name = "meta-signal-belief-nexus";
-            packageId = "meta-signal-belief-nexus 1.5.0";
+            packageId = "meta-signal-belief-nexus 1.5.1";
             usesDefaultFeatures = false;
             features = [ "datom" ];
           }
@@ -363,7 +369,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.9.0";
             usesDefaultFeatures = false;
             features = [ "datom" ];
           }
@@ -404,7 +410,7 @@ rec {
       };
       "belief-nexus-wire" = rec {
         crateName = "belief-nexus-wire";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/wire; };
         libName = "belief_nexus_wire";
@@ -416,7 +422,7 @@ rec {
           }
           {
             name = "meta-signal-belief-nexus";
-            packageId = "meta-signal-belief-nexus 1.5.0";
+            packageId = "meta-signal-belief-nexus 1.5.1";
             usesDefaultFeatures = false;
           }
           {
@@ -442,7 +448,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.9.0";
             usesDefaultFeatures = false;
           }
           {
@@ -918,7 +924,7 @@ rec {
       };
       "emission-belief-nexus" = rec {
         crateName = "emission-belief-nexus";
-        version = "1.5.0";
+        version = "1.6.0";
         edition = "2021";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./crates/emission; };
         libName = "emission_belief_nexus";
@@ -930,7 +936,7 @@ rec {
           }
           {
             name = "meta-signal-belief-nexus";
-            packageId = "meta-signal-belief-nexus 1.5.0";
+            packageId = "meta-signal-belief-nexus 1.5.1";
             usesDefaultFeatures = false;
           }
           {
@@ -951,7 +957,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.9.0";
             usesDefaultFeatures = false;
           }
           {
@@ -1827,7 +1833,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.8.0";
             usesDefaultFeatures = false;
           }
           {
@@ -1841,15 +1847,15 @@ rec {
           "datom" = [ "dep:datom-codec" "dep:protos" "signal/datom" "signal-belief-nexus/datom" "translator/datom" ];
         };
       };
-      "meta-signal-belief-nexus 1.5.0" = rec {
+      "meta-signal-belief-nexus 1.5.1" = rec {
         crateName = "meta-signal-belief-nexus";
-        version = "1.5.0";
+        version = "1.5.1";
         edition = "2021";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-belief-nexus";
-          rev = "fb90ee12fe9d99bbf7043b1ee589e28c8ce0325f";
-          sha256 = "0nij97hv6i7f0yvmbv8ijhk9k9v89a6m8k0mw0c1k5h85wc1f43c";
+          rev = "ab08bf50dc88eff4ec4f8d85f19d53842c46177a";
+          sha256 = "0b7sh8dx82mq82nir51dkr1p8l14scd070nifv4xma19lyjp6jbx";
         };
         libName = "meta_signal_belief_nexus";
         dependencies = [
@@ -1876,7 +1882,7 @@ rec {
           }
           {
             name = "signal-belief-nexus";
-            packageId = "signal-belief-nexus";
+            packageId = "signal-belief-nexus 0.9.0";
             usesDefaultFeatures = false;
           }
           {
@@ -2967,7 +2973,7 @@ rec {
         };
         resolvedDefaultFeatures = [ "datom" "default" ];
       };
-      "signal-belief-nexus" = rec {
+      "signal-belief-nexus 0.8.0" = rec {
         crateName = "signal-belief-nexus";
         version = "0.8.0";
         edition = "2021";
@@ -2976,6 +2982,45 @@ rec {
           url = "https://github.com/LiGoldragon/signal-belief-nexus";
           rev = "5cef07c5329995411165590b461a3b297e6e2876";
           sha256 = "0p1crd92pb9czx4wic0mn0kfg8mv6fis6a3zqc76jm78x9g07r6i";
+        };
+        libName = "signal_belief_nexus";
+        dependencies = [
+          {
+            name = "nexus";
+            packageId = "nexus";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "translator";
+            packageId = "translator";
+            usesDefaultFeatures = false;
+            features = [ "unix" ];
+          }
+        ];
+        features = {
+          "datom" = [ "dep:datom-codec" "dep:protos" "signal/datom" "translator/datom" "nexus/datom" ];
+        };
+      };
+      "signal-belief-nexus 0.9.0" = rec {
+        crateName = "signal-belief-nexus";
+        version = "0.9.0";
+        edition = "2021";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/signal-belief-nexus";
+          rev = "811459ff25600bfae291b9bf6d8606fff3f218e6";
+          sha256 = "0sdldy98807ly8r9y8mpq2m95cwnjdhyy08l5qib9xwc35mh3x9d";
         };
         libName = "signal_belief_nexus";
         dependencies = [

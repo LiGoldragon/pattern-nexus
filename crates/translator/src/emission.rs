@@ -71,7 +71,7 @@ mod tests {
     }
 
     fn missing_repository() -> emission::Emission {
-        emission::Emission::Snapshot(public::Repository(public::RepositoryPath(
+        emission::Emission::Snapshot(public::ModuleSource::Repository(public::Path(
             "/definitely/missing".into(),
         )))
     }
@@ -93,7 +93,10 @@ mod tests {
         );
         assert!(matches!(
             outcome.outcome,
-            emission::Outcome::Snapshotting(emission::Snapshotting::Refused(_))
+            emission::Outcome::Snapshotting(emission::Snapshotting::Refused(refusal))
+                if refusal.module_source == public::ModuleSource::Repository(public::Path(
+                    "/definitely/missing".into(),
+                ))
         ));
     }
 

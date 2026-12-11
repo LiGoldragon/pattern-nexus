@@ -17,7 +17,7 @@ use nexus_serving::NexusBootstrap;
 use bootstrap::RunningUser;
 use carried::EffectEmitting;
 use emission_belief_nexus as emission;
-use emission_belief_nexus::ReportingFileFailure as _;
+use emission_belief_nexus::{ReportingFileFailure as _, SourceIdentifying as _};
 use meta_signal_belief_nexus as meta;
 use signal_belief_nexus as wire;
 use std::{collections::HashMap, path::PathBuf};
@@ -91,8 +91,8 @@ trait CoreRebuilding {
 impl CoreRebuilding for MemoryImage {
     fn rebuild_core(&self) -> Result<BeliefCore, ()> {
         let mut core = BeliefCore::default();
-        for repository in &self.repositories {
-            core.observe(repository.source_snapshot.clone().into())
+        for source in &self.sources {
+            core.observe(source.source_snapshot.clone().into())
                 .map_err(|_| ())?;
         }
         for workspace in &self.workspaces {
@@ -167,17 +167,16 @@ trait ResolveRefusing {
 impl ResolveRefusing for ResolveError {
     fn resolve_refusal(self) -> wire::Refusal {
         match self {
-            ResolveError::Ambiguous { name, repositories } => {
-                let repository = repositories
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| wire::Repository(wire::RepositoryPath(String::new())));
+            ResolveError::Ambiguous { name, sources } => {
+                let Some(module_source) = sources.first().cloned() else {
+                    return wire::Refusal::NotReady;
+                };
                 wire::Refusal::Source(wire::SourceFailure {
-                    repository,
+                    module_source,
                     source_operation: wire::SourceOperation::Resolving,
                     source_evidence: wire::SourceEvidence::Ambiguous(wire::Ambiguous_Data {
                         module_name: name,
-                        repository_vector: repositories,
+                        module_source_vector: sources,
                     }),
                 })
             }
@@ -195,7 +194,7 @@ trait SourceRefusing {
 impl SourceRefusing for emission::SourceRefusal {
     fn source_failure(self, operation: wire::SourceOperation) -> wire::SourceFailure {
         wire::SourceFailure {
-            repository: self.repository,
+            module_source: self.module_source,
             source_operation: operation,
             source_evidence: match self.source_evidence {
                 emission::SourceEvidence::NotRepository => wire::SourceEvidence::NotRepository,
@@ -211,6 +210,10 @@ impl SourceRefusing for emission::SourceRefusal {
                         emission::InvalidPlacement::NonScalar => wire::InvalidPlacement::NonScalar,
                         emission::InvalidPlacement::Duplicate => wire::InvalidPlacement::Duplicate,
                     },
+                }),
+                emission::SourceEvidence::Unreadable(value) => wire::SourceEvidence::Unreadable(wire::Unreadable_Data {
+                    path: value.path,
+                    string: value.string,
                 }),
                 emission::SourceEvidence::Translator(value) => wire::SourceEvidence::Translator(value),
             },
@@ -310,7 +313,7 @@ impl WatchFailing for WatchFailure {
             repository: repository.clone(),
             source_revision_option: revision,
             evidence: WatchEvidence::Source(wire::SourceFailure {
-                repository,
+                module_source: wire::ModuleSource::Repository(repository.0),
                 source_operation: wire::SourceOperation::Watching,
                 source_evidence: wire::SourceEvidence::MainUnavailable,
             }),
@@ -476,7 +479,7 @@ mod tests {
                 retention_policy: meta::RetentionPolicy::KeepAll,
                 git_executable_option: Some(emission::GitExecutable(wire::ExecutablePath("git".into()))),
             },
-            repositories: Vec::new(),
+            sources: Vec::new(),
             workspaces: Vec::new(),
             cleanup_maintenance: Vec::new(),
             next_event_sequence: 1,
@@ -492,11 +495,38 @@ mod tests {
     }
 
     fn repository() -> wire::Repository {
-        wire::Repository(wire::RepositoryPath("/repo".into()))
+        wire::Repository(wire::Path("/repo".into()))
     }
 
     fn other_repository() -> wire::Repository {
-        wire::Repository(wire::RepositoryPath("/z-repo".into()))
+        wire::Repository(wire::Path("/z-repo".into()))
+    }
+
+    fn repository_module_source() -> wire::ModuleSource {
+        wire::ModuleSource::Repository(repository().0.clone())
+    }
+
+    fn other_repository_module_source() -> wire::ModuleSource {
+        wire::ModuleSource::Repository(other_repository().0.clone())
+    }
+
+    fn directory_module_source() -> wire::ModuleSource {
+        wire::ModuleSource::Directory(wire::Path("/directory".into()))
+    }
+
+    fn directory_module() -> wire::ModuleName {
+        wire::ModuleName {
+            kind: wire::Kind::Vision,
+            subject: wire::Subject("directory-only".into()),
+            version: wire::Version(0),
+        }
+    }
+
+    fn snapshot_revision(snapshot: &emission::SourceSnapshot) -> &wire::SourceRevision {
+        let emission::SourceState::Repository(state) = &snapshot.source_state else {
+            panic!("expected a repository snapshot")
+        };
+        &state.source_revision
     }
 
     fn workspace() -> wire::Workspace {
@@ -509,9 +539,11 @@ mod tests {
 
     fn snapshot(revision: &str, content: &str) -> emission::SourceSnapshot {
         emission::SourceSnapshot {
-            repository: repository(),
-            source_revision: wire::SourceRevision(revision.into()),
-            module_source_vector: vec![emission::ModuleSource {
+            source_state: emission::SourceState::Repository(wire::RepositoryState {
+                repository: repository(),
+                source_revision: wire::SourceRevision(revision.into()),
+            }),
+            module_file_vector: vec![emission::ModuleFile {
                 module_name: module(),
                 relative_path: wire::RelativePath("vision/nexus/0.md".into()),
                 placement_option: None,
@@ -522,9 +554,11 @@ mod tests {
 
     fn other_snapshot(revision: &str, content: &str) -> emission::SourceSnapshot {
         emission::SourceSnapshot {
-            repository: other_repository(),
-            source_revision: wire::SourceRevision(revision.into()),
-            module_source_vector: vec![emission::ModuleSource {
+            source_state: emission::SourceState::Repository(wire::RepositoryState {
+                repository: other_repository(),
+                source_revision: wire::SourceRevision(revision.into()),
+            }),
+            module_file_vector: vec![emission::ModuleFile {
                 module_name: wire::ModuleName {
                     kind: wire::Kind::Knowledge,
                     subject: wire::Subject("unrelated".into()),
@@ -539,11 +573,25 @@ mod tests {
 
     fn conflicting_snapshot(revision: &str, content: &str) -> emission::SourceSnapshot {
         emission::SourceSnapshot {
-            repository: other_repository(),
-            source_revision: wire::SourceRevision(revision.into()),
-            module_source_vector: vec![emission::ModuleSource {
+            source_state: emission::SourceState::Repository(wire::RepositoryState {
+                repository: other_repository(),
+                source_revision: wire::SourceRevision(revision.into()),
+            }),
+            module_file_vector: vec![emission::ModuleFile {
                 module_name: module(),
                 relative_path: wire::RelativePath("vision/nexus/0.md".into()),
+                placement_option: None,
+                content: emission::Content(content.into()),
+            }],
+        }
+    }
+
+    fn directory_snapshot(content: &str) -> emission::SourceSnapshot {
+        emission::SourceSnapshot {
+            source_state: emission::SourceState::Directory(wire::Path("/directory".into())),
+            module_file_vector: vec![emission::ModuleFile {
+                module_name: directory_module(),
+                relative_path: wire::RelativePath("vision/directory-only/0.md".into()),
                 placement_option: None,
                 content: emission::Content(content.into()),
             }],
@@ -586,10 +634,25 @@ mod tests {
         wire::Owner::Peer(translator::PeerId(name.into()))
     }
 
+    fn directory_module_bytes(daemon: &Daemon<FakeEffects, FakeMemory>) -> Vec<u8> {
+        let mut core = daemon.memory.rebuild_core().unwrap();
+        let defaults = daemon.memory.configuration.placement_default_vector.iter()
+            .map(|value| (value.kind.clone(), value.placement.clone()))
+            .collect();
+        let request = wire::FurnishRequest {
+            workspace: workspace_named("directory-index"),
+            harness: wire::Harness::Codex,
+            module_name_vector: vec![directory_module()],
+        };
+        let plan = core.prepare_furnish_with_defaults(request, &defaults).unwrap();
+        plan.image.skills.into_iter().find(|skill| skill.name == directory_module())
+            .expect("the directory module is in the source index").bytes
+    }
+
     fn register(daemon: &mut Daemon<FakeEffects, FakeMemory>) {
         let response = daemon.handle(PublicCall {
             caller: caller(),
-            query: wire::Input::Register(repository()),
+            query: wire::Input::Register(repository_module_source()),
         });
         assert!(matches!(response, wire::Output::Registered(_)));
     }
@@ -631,7 +694,7 @@ mod tests {
         };
         let memory = FakeMemory { image: Some(ready_memory()), ..Default::default() };
         let mut daemon = Daemon::start(bootstrap(), effects, memory).unwrap();
-        let registered = daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) });
+        let registered = daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository_module_source()) });
         assert!(matches!(registered, wire::Output::Registered(_)));
         let second = translator::Caller { user_id: translator::UserId(1000), process_id: translator::ProcessId(999) };
         let furnished = daemon.handle(PublicCall { caller: second.clone(), query: wire::Input::Furnish(furnish_request()) });
@@ -689,7 +752,7 @@ mod tests {
         let memory = FakeMemory { image: Some(image), ..Default::default() };
         let mut daemon = Daemon::start(bootstrap(), effects, memory).unwrap();
         let first = wire::Owner::Peer(translator::PeerId("client".into()));
-        let registered = daemon.handle_as(PublicCall { caller: caller(), query: wire::Input::Register(repository()) }, first);
+        let registered = daemon.handle_as(PublicCall { caller: caller(), query: wire::Input::Register(repository_module_source()) }, first);
         assert!(matches!(registered, wire::Output::Registered(_)));
         let second_caller = translator::Caller { user_id: translator::UserId(1000), process_id: translator::ProcessId(55) };
         let response = daemon.handle_as(PublicCall { caller: second_caller, query: wire::Input::Resolve(vec![module()]) }, wire::Owner::Peer(translator::PeerId("other".into())));
@@ -701,7 +764,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("belief.matrix");
         let mut image = ready_memory();
-        image.repositories = vec![
+        image.sources = vec![
             Source { owner: image.owner.clone(), source_snapshot: snapshot("one", "one") },
             Source { owner: image.owner.clone(), source_snapshot: other_snapshot("two", "two") },
         ];
@@ -718,7 +781,7 @@ mod tests {
         drop(matrix);
 
         let mut changed = image.clone();
-        changed.repositories.remove(0);
+        changed.sources.remove(0);
         changed.workspaces[1].retention_policy = meta::RetentionPolicy::KeepPrevious(meta::PositiveInteger(1));
         changed.next_event_sequence = 7;
         let mut matrix = BeliefMatrix::open(&path).unwrap();
@@ -798,14 +861,12 @@ mod tests {
         let mut daemon = Daemon::start(bootstrap(), effects, memory).unwrap();
         let response = daemon.handle(PublicCall {
             caller: caller(),
-            query: wire::Input::Register(repository()),
+            query: wire::Input::Register(repository_module_source()),
         });
-        assert!(
-            matches!(response, wire::Output::Registered(wire::RepositoryState { source_revision: wire::SourceRevision(ref value), .. }) if value == "two")
-        );
+        assert_eq!(response, wire::Output::Registered(repository_module_source()));
         assert_eq!(
-            daemon.memory.repositories[0].source_snapshot.source_revision,
-            wire::SourceRevision("two".into())
+            snapshot_revision(&daemon.memory.sources[0].source_snapshot),
+            &wire::SourceRevision("two".into())
         );
     }
 
@@ -824,19 +885,19 @@ mod tests {
 
         let response = daemon.handle(PublicCall {
             caller: caller(),
-            query: wire::Input::Register(repository()),
+            query: wire::Input::Register(repository_module_source()),
         });
 
         assert!(matches!(response, wire::Output::Refused(wire::Refusal::NotReady)));
         assert_eq!(daemon.memory, initial);
         assert_eq!(daemon.store.stores, 0);
-        assert_eq!(daemon.effects.calls, vec![emission::Emission::Snapshot(repository())]);
+        assert_eq!(daemon.effects.calls, vec![emission::Emission::Snapshot(repository_module_source())]);
     }
 
     #[test]
     fn register_refusals_are_bound_to_the_requested_repository() {
         let wrong_repository = emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
-            repository: other_repository(),
+            module_source: other_repository_module_source(),
             source_operation: emission::SourceOperation::ReadingMain,
             source_evidence: emission::SourceEvidence::MainUnavailable,
         }));
@@ -846,7 +907,7 @@ mod tests {
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
         }));
         let matching = emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
-            repository: repository(),
+            module_source: repository_module_source(),
             source_operation: emission::SourceOperation::ReadingMain,
             source_evidence: emission::SourceEvidence::MainUnavailable,
         }));
@@ -857,7 +918,7 @@ mod tests {
             (wrong_repository, wire::Output::Refused(wire::Refusal::NotReady)),
             (wrong_variant, wire::Output::Unobserved(nexus::Unobserved::Unanswered)),
             (matching, wire::Output::Refused(wire::Refusal::Source(wire::SourceFailure {
-                repository: repository(),
+                module_source: repository_module_source(),
                 source_operation: wire::SourceOperation::Snapshotting,
                 source_evidence: wire::SourceEvidence::MainUnavailable,
             }))),
@@ -870,7 +931,7 @@ mod tests {
                 FakeMemory { image: Some(initial.clone()), ..Default::default() },
             ).unwrap();
 
-            let response = daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) });
+            let response = daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository_module_source()) });
 
             assert_eq!(response, expected);
             assert_eq!(daemon.memory, initial);
@@ -906,11 +967,49 @@ mod tests {
         assert_eq!(
             daemon.handle(PublicCall {
                 caller: caller(),
-                query: wire::Input::Register(repository()),
+                query: wire::Input::Register(repository_module_source()),
             }),
             wire::Output::Unobserved(nexus::Unobserved::Unanswered),
         );
         assert_eq!(daemon.memory, initial);
+        assert_eq!(daemon.store.stores, 0);
+    }
+
+    #[test]
+    fn unreadable_directory_refusal_keeps_its_tag_and_path_evidence() {
+        let unreadable = emission::Unreadable_Data {
+            path: wire::Path("/directory/vision/witness/0.md".into()),
+            string: "permission denied".into(),
+        };
+        let mut daemon = Daemon::start(
+            bootstrap(),
+            FakeEffects {
+                replies: [emission::Outcome::Snapshotting(emission::Snapshotting::Refused(
+                    emission::SourceRefusal {
+                        module_source: directory_module_source(),
+                        source_operation: emission::SourceOperation::ReadingTree,
+                        source_evidence: emission::SourceEvidence::Unreadable(unreadable.clone()),
+                    },
+                ))].into(),
+                ..Default::default()
+            },
+            FakeMemory { image: Some(ready_memory()), ..Default::default() },
+        ).unwrap();
+
+        let response = daemon.handle(PublicCall {
+            caller: caller(),
+            query: wire::Input::Register(directory_module_source()),
+        });
+
+        assert_eq!(response, wire::Output::Refused(wire::Refusal::Source(wire::SourceFailure {
+            module_source: directory_module_source(),
+            source_operation: wire::SourceOperation::Snapshotting,
+            source_evidence: wire::SourceEvidence::Unreadable(wire::Unreadable_Data {
+                path: unreadable.path,
+                string: unreadable.string,
+            }),
+        })));
+        assert!(daemon.memory.sources.is_empty());
         assert_eq!(daemon.store.stores, 0);
     }
 
@@ -932,20 +1031,81 @@ mod tests {
 
         let response = daemon.handle(PublicCall {
             caller: caller(),
-            query: wire::Input::Register(repository()),
+            query: wire::Input::Register(repository_module_source()),
         });
 
         assert!(matches!(
             response,
-            wire::Output::Registered(wire::RepositoryState {
-                repository: ref value,
-                source_revision: wire::SourceRevision(ref revision),
-            }) if value == &repository() && revision == "one"
+            wire::Output::Registered(source) if source == repository_module_source()
         ));
-        assert_eq!(daemon.memory.repositories.len(), 1);
-        assert_eq!(daemon.memory.repositories[0].source_snapshot, snapshot("one", "one"));
+        assert_eq!(daemon.memory.sources.len(), 1);
+        assert_eq!(daemon.memory.sources[0].source_snapshot, snapshot("one", "one"));
         assert_eq!(daemon.store.stores, 1);
         assert_eq!(daemon.store.image, Some(daemon.memory.clone()));
+    }
+
+    #[test]
+    fn directory_registration_is_one_shot_and_repository_observation_does_not_touch_it() {
+        let mut daemon = Daemon::start(
+            bootstrap(),
+            FakeEffects {
+                replies: [
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(directory_snapshot("directory first bytes"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("repo one", "repo one bytes"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("repo one", "repo one bytes"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("repo two", "repo two bytes"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(directory_snapshot("directory second bytes"))),
+                ].into(),
+                ..Default::default()
+            },
+            FakeMemory { image: Some(ready_memory()), ..Default::default() },
+        ).unwrap();
+
+        let directory_registration = daemon.handle(PublicCall {
+            caller: caller(),
+            query: wire::Input::Register(directory_module_source()),
+        });
+        assert_eq!(directory_registration, wire::Output::Registered(directory_module_source()));
+        assert_eq!(daemon.effects.calls, vec![emission::Emission::Snapshot(directory_module_source())],
+            "a directory is snapshotted exactly once on registration");
+        assert!(daemon.registered_repositories().is_empty(), "directories are not watched repositories");
+        assert_eq!(directory_module_bytes(&daemon), b"directory first bytes");
+
+        let repository_registration = daemon.handle(PublicCall {
+            caller: caller(),
+            query: wire::Input::Register(other_repository_module_source()),
+        });
+        assert_eq!(repository_registration, wire::Output::Registered(other_repository_module_source()));
+        assert_eq!(daemon.registered_repositories(), vec![other_repository()],
+            "only repository sources enter the main-watch index");
+
+        let before_observation = daemon.effects.calls.len();
+        let observed = daemon.observe_repositories();
+        assert!(matches!(
+            observed.as_slice(),
+            [Event { frame: Frame::Changed(wire::Furnishing::Changed(change)), .. }]
+                if change.module_source == other_repository_module_source()
+        ), "the changed unrelated repository is announced without a directory event: {observed:?}");
+        assert_eq!(
+            &daemon.effects.calls[before_observation..],
+            &[emission::Emission::Snapshot(other_repository_module_source())],
+            "observing an unrelated repository must not read the directory again"
+        );
+        assert_eq!(directory_module_bytes(&daemon), b"directory first bytes",
+            "an unrelated repository observation leaves the directory's module index unchanged");
+
+        let re_registered = daemon.handle(PublicCall {
+            caller: caller(),
+            query: wire::Input::Register(directory_module_source()),
+        });
+        assert_eq!(re_registered, wire::Output::Registered(directory_module_source()));
+        assert_eq!(
+            &daemon.effects.calls[daemon.effects.calls.len() - 1..],
+            &[emission::Emission::Snapshot(directory_module_source())],
+            "directory bytes are read again only when explicitly re-registered"
+        );
+        assert_eq!(directory_module_bytes(&daemon), b"directory second bytes");
+        assert_eq!(daemon.registered_repositories(), vec![other_repository()]);
     }
 
     #[test]
@@ -977,9 +1137,8 @@ mod tests {
         ]);
 
         assert!(matches!(
-            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) }),
-            wire::Output::Registered(wire::RepositoryState { source_revision: wire::SourceRevision(ref revision), .. })
-                if revision == "two"
+            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository_module_source()) }),
+            wire::Output::Registered(source) if source == repository_module_source()
         ));
         let stored = daemon.workspace(&workspace()).unwrap();
         assert_eq!(stored.furnished_workspace_option.as_ref().unwrap().publication_revision, wire::PublicationRevision(2));
@@ -1034,7 +1193,7 @@ mod tests {
         ]);
 
         assert!(matches!(
-            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) }),
+            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository_module_source()) }),
             wire::Output::Registered(_)
         ));
         let stored = daemon.workspace(&workspace()).unwrap();
@@ -1075,7 +1234,7 @@ mod tests {
         daemon.effects.replies.push_back(emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("two", "two"))));
 
         assert!(matches!(
-            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) }),
+            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository_module_source()) }),
             wire::Output::Refused(wire::Refusal::Matrix(wire::MatrixFailure {
                 matrix_operation: wire::MatrixOperation::Recording,
                 ..
@@ -1201,7 +1360,7 @@ mod tests {
         assert!(panic.is_err(), "fixture must stop after the newer source snapshot is durable");
 
         let durable = committed.lock().unwrap().clone().unwrap();
-        assert_eq!(durable.repositories[0].source_snapshot.source_revision, wire::SourceRevision("two".into()));
+        assert_eq!(snapshot_revision(&durable.sources[0].source_snapshot), &wire::SourceRevision("two".into()));
         assert_eq!(durable.workspaces[0].furnished_workspace_option, Some(old.clone()));
         assert!(durable.workspaces[0].publication_option.is_none());
 
@@ -1247,7 +1406,7 @@ mod tests {
             ));
         }
         let mut durable = daemon.memory.clone();
-        durable.repositories[0].source_snapshot = snapshot("two", "two");
+        durable.sources[0].source_snapshot = snapshot("two", "two");
 
         let restarted = Daemon::start(
             bootstrap(),
@@ -1289,7 +1448,7 @@ mod tests {
         ));
         let prior = daemon.memory.workspaces[0].furnished_workspace_option.clone().unwrap();
         let mut durable = daemon.memory.clone();
-        durable.repositories.push(Source {
+        durable.sources.push(Source {
             owner: wire::Owner::Login(caller().user_id),
             source_snapshot: conflicting_snapshot("other", "ambiguous"),
         });
@@ -1333,7 +1492,7 @@ mod tests {
         ));
         let prior = daemon.memory.workspaces[0].furnished_workspace_option.clone().unwrap();
         let mut durable = daemon.memory.clone();
-        durable.repositories[0].source_snapshot = snapshot("two", "two");
+        durable.sources[0].source_snapshot = snapshot("two", "two");
 
         let failed = Daemon::start(
             bootstrap(),
@@ -1595,12 +1754,12 @@ mod tests {
         let Frame::Changed(wire::Furnishing::Changed(change)) = &events[1].frame else {
             panic!("a source's move is announced after its furnishing: {:?}", events[1].frame);
         };
-        assert_eq!(change.repository, repository());
+        assert_eq!(change.module_source, repository_module_source());
         assert_eq!(change.changed_modules.0, vec![module()]);
         assert_eq!(change.refurnished_workspaces.0, vec![workspace()]);
         assert_eq!(
-            daemon.memory.repositories[0].source_snapshot.source_revision,
-            wire::SourceRevision("two".into())
+            snapshot_revision(&daemon.memory.sources[0].source_snapshot),
+            &wire::SourceRevision("two".into())
         );
     }
 
@@ -1626,7 +1785,7 @@ mod tests {
         assert!(matches!(
             daemon.handle(PublicCall {
                 caller: caller(),
-                query: wire::Input::Register(other_repository()),
+                query: wire::Input::Register(other_repository_module_source()),
             }),
             wire::Output::Registered(_)
         ));
@@ -1711,7 +1870,7 @@ mod tests {
         ).unwrap();
         register(&mut daemon);
         assert!(matches!(
-            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(other_repository()) }),
+            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(other_repository_module_source()) }),
             wire::Output::Registered(_)
         ));
         assert!(matches!(
@@ -1734,7 +1893,7 @@ mod tests {
         let malformed = [
             (
                 emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
-                    repository: other_repository(),
+                    module_source: other_repository_module_source(),
                     source_operation: emission::SourceOperation::ReadingMain,
                     source_evidence: emission::SourceEvidence::MainUnavailable,
                 })),
@@ -1763,7 +1922,7 @@ mod tests {
 
         daemon.effects.replies.extend([
             emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
-                repository: repository(),
+                module_source: repository_module_source(),
                 source_operation: emission::SourceOperation::ReadingTree,
                 source_evidence: emission::SourceEvidence::MainUnavailable,
             })),
@@ -1774,7 +1933,7 @@ mod tests {
             repository: repository(),
             source_revision_option: Some(wire::SourceRevision("one".into())),
             evidence: WatchEvidence::Source(wire::SourceFailure {
-                repository: repository(),
+                module_source: repository_module_source(),
                 source_operation: wire::SourceOperation::Watching,
                 source_evidence: wire::SourceEvidence::MainUnavailable,
             }),
@@ -2072,7 +2231,7 @@ mod tests {
             assert_eq!(
                 daemon.handle(PublicCall {
                     caller: caller(),
-                    query: wire::Input::Register(repository()),
+                    query: wire::Input::Register(repository_module_source()),
                 }),
                 wire::Output::Unobserved(unobserved),
             );
@@ -2135,7 +2294,7 @@ mod tests {
             publication_evidence: emission::PublicationEvidence::PermissionDenied,
         }));
         let wrong_variant_refusal = || emission::Outcome::Snapshotting(emission::Snapshotting::Refused(emission::SourceRefusal {
-            repository: repository(),
+            module_source: repository_module_source(),
             source_operation: emission::SourceOperation::ReadingMain,
             source_evidence: emission::SourceEvidence::MainUnavailable,
         }));
@@ -2487,7 +2646,7 @@ mod tests {
         assert!(matches!(
             daemon.handle(PublicCall {
                 caller: caller(),
-                query: wire::Input::Register(other_repository()),
+                query: wire::Input::Register(other_repository_module_source()),
             }),
             wire::Output::Registered(_)
         ));
@@ -2531,7 +2690,7 @@ mod tests {
 
     #[test]
     fn refusal_categories_discard_nested_diagnostics() {
-        let repository = repository();
+        let module_source = repository_module_source();
         let module_name = module();
         let source_evidence = [
             wire::SourceEvidence::NotRepository,
@@ -2544,17 +2703,21 @@ mod tests {
             }),
             wire::SourceEvidence::Ambiguous(wire::Ambiguous_Data {
                 module_name,
-                repository_vector: vec![repository.clone(), other_repository()],
+                module_source_vector: vec![repository_module_source(), other_repository_module_source()],
             }),
             wire::SourceEvidence::Translator(wire::Diagnostic {
                 executable_path: wire::ExecutablePath("/private/git".into()),
                 exit_status_option: Some(wire::ExitStatus(7)),
                 string: "private diagnostic".into(),
             }),
+            wire::SourceEvidence::Unreadable(wire::Unreadable_Data {
+                path: wire::Path("/private/directory/module.md".into()),
+                string: "permission denied".into(),
+            }),
         ];
         for source_evidence in source_evidence {
             let refusal = wire::Refusal::Source(wire::SourceFailure {
-                repository: repository.clone(),
+                module_source: module_source.clone(),
                 source_operation: wire::SourceOperation::Watching,
                 source_evidence,
             });
@@ -2929,7 +3092,7 @@ impl FurnishingDefaults for Configuration {
 pub struct MemoryImage {
     pub owner: wire::Owner,
     pub configuration: Configuration,
-    pub repositories: Vec<Source>,
+    pub sources: Vec<Source>,
     pub workspaces: Vec<WorkspaceState>,
     pub cleanup_maintenance: Vec<CleanupMaintenance>,
     pub next_event_sequence: i64,
@@ -2940,7 +3103,7 @@ impl From<wire::Owner> for MemoryImage {
         Self {
             owner,
             configuration: Configuration::default(),
-            repositories: Vec::new(),
+            sources: Vec::new(),
             workspaces: Vec::new(),
             cleanup_maintenance: Vec::new(),
             next_event_sequence: 1,
@@ -3130,10 +3293,7 @@ impl<E: EmissionPort, M: MemoryStore> Answering for Daemon<E, M> {
     }
 
     fn registered_repositories(&self) -> Vec<wire::Repository> {
-        self.memory
-            .repositories
-            .iter()
-            .map(|stored| stored.source_snapshot.repository.clone())
+        self.core.repository_states().into_iter().map(|state| state.repository)
             .collect()
     }
 }
@@ -3251,19 +3411,11 @@ impl<E: EmissionPort, M: MemoryStore> RepositoryObserving for Daemon<E, M> {
     fn observe_repositories(&mut self) -> Vec<Event> {
         let offset = self.events.len();
         self.watch_failures.clear();
-        let repositories: Vec<_> = self
-            .memory
-            .repositories
-            .iter()
-            .map(|stored| {
-                (
-                    stored.source_snapshot.repository.clone(),
-                    stored.source_snapshot.source_revision.clone(),
-                )
-            })
-            .collect();
-        for (repository, old_revision) in repositories {
-            let snapshotting = match self.emit_effect(repository.clone()) {
+        for held in self.core.repository_states() {
+            let repository = held.repository;
+            let old_revision = held.source_revision;
+            let source = wire::ModuleSource::Repository(repository.0.clone());
+            let snapshotting = match self.emit_effect(source.clone()) {
                 Ok(snapshotting) => snapshotting,
                 Err(unobserved) => {
                     self.watch_failures.push(WatchFailure {
@@ -3276,16 +3428,16 @@ impl<E: EmissionPort, M: MemoryStore> RepositoryObserving for Daemon<E, M> {
             };
             match snapshotting {
                 emission::Snapshotting::Snapshotted(snapshot)
-                    if snapshot.repository != repository => self
+                    if snapshot.source_state.module_source() != source => self
                         .watch_failures
                         .push(WatchFailure::unavailable(repository, Some(old_revision))),
                 emission::Snapshotting::Snapshotted(snapshot)
-                    if snapshot.source_revision == old_revision => {}
+                    if snapshot.source_state.repository_state().is_some_and(|state| state.source_revision == old_revision) => {}
                 emission::Snapshotting::Snapshotted(snapshot) => self.apply_snapshot(snapshot),
-                emission::Snapshotting::Refused(source)
-                    if source.repository == repository =>
+                emission::Snapshotting::Refused(refusal)
+                    if refusal.module_source == source =>
                 {
-                    let failure = source.source_failure(wire::SourceOperation::Watching);
+                    let failure = refusal.source_failure(wire::SourceOperation::Watching);
                     self.watch_failures.push(WatchFailure {
                         repository,
                         source_revision_option: Some(old_revision),
@@ -3441,11 +3593,11 @@ impl<E: EmissionPort, M: MemoryStore> EventRecording for Daemon<E, M> {
 
 /// A Daemon that registers sources and applies their changes.
 trait SourceRegistering {
-    /// Registers a repository for an owner: snapshots it, records it and furnishes again what it changes.
-    fn register(&mut self, owner: wire::Owner, caller: translator::Caller, repository: wire::Repository) -> wire::Output;
+    /// Records the source as read. Only a repository has a watch handoff and refurnishes on change.
+    fn register(&mut self, owner: wire::Owner, caller: translator::Caller, source: wire::ModuleSource) -> wire::Output;
 
-    /// Records a repository snapshot in the core and the Matrix, restoring both when the Matrix refuses it.
-    fn install_repository(
+    /// Records a source snapshot in the core and the Matrix, restoring both when the Matrix refuses it.
+    fn install_source(
         &mut self,
         owner: wire::Owner,
         snapshot: emission::SourceSnapshot,
@@ -3457,77 +3609,64 @@ trait SourceRegistering {
     /// A source's main moved: each owner the source or a workspace furnished again belongs to is told what changed, and which of its workspaces were furnished again.
     fn announce_source_change(
         &mut self,
-        repository: wire::Repository,
+        source: wire::ModuleSource,
         changed_modules: wire::ChangedModules,
         refurnished: Vec<(wire::Owner, wire::Workspace)>,
     );
 }
 
 impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
-    fn register(&mut self, owner: wire::Owner, caller: translator::Caller, repository: wire::Repository) -> wire::Output {
+    fn register(&mut self, owner: wire::Owner, caller: translator::Caller, source: wire::ModuleSource) -> wire::Output {
         if self
             .memory
-            .repositories
+            .sources
             .iter()
             .any(|stored| stored.owner != owner)
         {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
         }
-        if self
-            .repository(&repository)
-            .is_some_and(|stored| stored.owner != owner)
-        {
-            return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
-        }
-        let snapshotting = match self.emit_effect(repository.clone()) {
+        let snapshotting = match self.emit_effect(source.clone()) {
             Ok(snapshotting) => snapshotting,
             Err(unobserved) => return wire::Output::Unobserved(unobserved),
         };
         let first = match snapshotting {
-            emission::Snapshotting::Snapshotted(snapshot) if snapshot.repository == repository => snapshot,
-            emission::Snapshotting::Refused(refusal) if refusal.repository == repository => {
+            emission::Snapshotting::Snapshotted(snapshot) if snapshot.source_state.module_source() == source => snapshot,
+            emission::Snapshotting::Refused(refusal) if refusal.module_source == source => {
                 return wire::Output::Refused(wire::Refusal::Source(refusal.source_failure(
                     wire::SourceOperation::Snapshotting,
                 )));
             }
             _ => return wire::Output::Refused(wire::Refusal::NotReady),
         };
-        let change = match self.install_repository(owner, first.clone()) {
+        let first_state = first.source_state.clone();
+        let change = match self.install_source(owner, first) {
             Ok(change) => change,
             Err(()) => return wire::Output::Refused(wire::MatrixOperation::Recording.matrix_refusal()),
         };
-        self.refurnish_changed_workspaces(change);
-        // Immediate next observation closes the register/watch handoff window.
-        if let Ok(emission::Snapshotting::Snapshotted(next)) = self.emit_effect(repository.clone())
-        {
-            if next.repository == repository && next.source_revision != first.source_revision {
-                self.apply_snapshot(next);
+        if let emission::SourceState::Repository(_) = first_state {
+            self.refurnish_changed_workspaces(change);
+            // Only a repository has a watch handoff to close.
+            if let Ok(emission::Snapshotting::Snapshotted(next)) = self.emit_effect(source.clone()) {
+                if next.source_state.module_source() == source && next.source_state != first_state {
+                    self.apply_snapshot(next);
+                }
             }
         }
-        let revision = self
-            .repository(&repository)
-            .expect("registered repository")
-            .source_snapshot
-            .source_revision
-            .clone();
-        wire::Output::Registered(wire::RepositoryState {
-            repository,
-            source_revision: revision,
-        })
+        wire::Output::Registered(source)
     }
 
-    fn install_repository(
+    fn install_source(
         &mut self,
         owner: wire::Owner,
         snapshot: emission::SourceSnapshot,
     ) -> Result<SnapshotChange, ()> {
         let previous = self.memory.clone();
         let change = self.core.observe(snapshot.clone().into()).map_err(|_| ())?;
-        if let Some(stored) = self.repository_mut(&snapshot.repository) {
+        if let Some(stored) = self.source_mut(&snapshot.source_state.module_source()) {
             stored.source_snapshot = snapshot;
         } else {
             self.memory
-                .repositories
+                .sources
                 .push(Source { owner, source_snapshot: snapshot });
         }
         self.sort();
@@ -3541,8 +3680,10 @@ impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
 
     fn apply_snapshot(&mut self, snapshot: emission::SourceSnapshot) {
         let previous = self.memory.clone();
-        let repository = snapshot.repository.clone();
-        let revision = snapshot.source_revision.clone();
+        let Some(state) = snapshot.source_state.repository_state().cloned() else { return; };
+        let repository = state.repository;
+        let source = wire::ModuleSource::Repository(repository.0.clone());
+        let revision = state.source_revision;
         let change = match self.core.observe(snapshot.clone().into()) {
             Ok(change) => change,
             Err(_) => {
@@ -3553,7 +3694,7 @@ impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
                 return;
             }
         };
-        if let Some(stored) = self.repository_mut(&repository) {
+        if let Some(stored) = self.source_mut(&source) {
             stored.source_snapshot = snapshot;
         }
         if self.persist().is_err() {
@@ -3566,21 +3707,21 @@ impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
         let changed_modules = wire::ChangedModules(change.changed.clone());
         let refurnished = self.refurnish_changed_workspaces(change);
         if !changed_modules.0.is_empty() {
-            self.announce_source_change(repository, changed_modules, refurnished);
+            self.announce_source_change(source, changed_modules, refurnished);
         }
     }
 
     fn announce_source_change(
         &mut self,
-        repository: wire::Repository,
+        source: wire::ModuleSource,
         changed_modules: wire::ChangedModules,
         refurnished: Vec<(wire::Owner, wire::Workspace)>,
     ) {
         let mut owners: Vec<wire::Owner> = self
             .memory
-            .repositories
+            .sources
             .iter()
-            .filter(|stored| stored.source_snapshot.repository == repository)
+            .filter(|stored| stored.source_snapshot.source_state.module_source() == source)
             .map(|stored| stored.owner.clone())
             .collect();
         for (owner, _) in &refurnished {
@@ -3595,7 +3736,7 @@ impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
                 .map(|(_, workspace)| workspace.clone())
                 .collect();
             let change = wire::SourceChange {
-                repository: repository.clone(),
+                module_source: source.clone(),
                 changed_modules: changed_modules.clone(),
                 refurnished_workspaces: wire::RefurnishedWorkspaces(workspaces),
             };
@@ -4100,11 +4241,8 @@ trait MatrixKeeping {
     /// Stores the memory image in the Matrix.
     fn persist(&mut self) -> Result<(), MemoryError>;
 
-    /// The registered source of a repository.
-    fn repository(&self, repository: &wire::Repository) -> Option<&Source>;
-
-    /// The registered source of a repository, for change.
-    fn repository_mut(&mut self, repository: &wire::Repository) -> Option<&mut Source>;
+    /// The registered source, for change.
+    fn source_mut(&mut self, source: &wire::ModuleSource) -> Option<&mut Source>;
 
     /// The recorded state of a workspace.
     fn workspace(&self, workspace: &wire::Workspace) -> Option<&WorkspaceState>;
@@ -4121,18 +4259,11 @@ impl<E: EmissionPort, M: MemoryStore> MatrixKeeping for Daemon<E, M> {
         self.store.store(&self.memory)
     }
 
-    fn repository(&self, repository: &wire::Repository) -> Option<&Source> {
+    fn source_mut(&mut self, source: &wire::ModuleSource) -> Option<&mut Source> {
         self.memory
-            .repositories
-            .iter()
-            .find(|stored| &stored.source_snapshot.repository == repository)
-    }
-
-    fn repository_mut(&mut self, repository: &wire::Repository) -> Option<&mut Source> {
-        self.memory
-            .repositories
+            .sources
             .iter_mut()
-            .find(|stored| &stored.source_snapshot.repository == repository)
+            .find(|stored| &stored.source_snapshot.source_state.module_source() == source)
     }
 
     fn workspace(&self, workspace: &wire::Workspace) -> Option<&WorkspaceState> {
@@ -4151,8 +4282,8 @@ impl<E: EmissionPort, M: MemoryStore> MatrixKeeping for Daemon<E, M> {
 
     fn sort(&mut self) {
         self.memory
-            .repositories
-            .sort_by_key(|value| value.source_snapshot.repository.0 .0.clone());
+            .sources
+            .sort_by_key(matrix_engine::EngineRecord::record_key);
         self.memory
             .workspaces
             .sort_by_key(|value| value.furnish_request.workspace.0 .0.clone());

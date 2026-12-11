@@ -6,14 +6,14 @@
 
 use emission_belief_nexus as emission;
 use emission_belief_nexus::module_text::{ModuleText, Placed};
-use emission_belief_nexus::Manifesting;
+use emission_belief_nexus::{Manifesting, SourceIdentifying};
 use meta_signal_belief_nexus as meta;
 use sha2::{Digest, Sha256};
 use signal_belief_nexus as wire;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModuleSource {
+pub struct ModuleFile {
     pub name: wire::ModuleName,
     pub relative_path: wire::RelativePath,
     pub placement: Option<wire::Placement>,
@@ -22,9 +22,8 @@ pub struct ModuleSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceSnapshot {
-    pub repository: wire::Repository,
-    pub revision: wire::SourceRevision,
-    pub modules: Vec<ModuleSource>,
+    pub source_state: emission::SourceState,
+    pub modules: Vec<ModuleFile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +33,7 @@ pub enum SnapshotError {
         path: wire::RelativePath,
     },
     DuplicateModule {
-        repository: wire::Repository,
+        source: wire::ModuleSource,
         name: wire::ModuleName,
     },
 }
@@ -43,7 +42,7 @@ pub enum SnapshotError {
 pub enum ResolveError {
     Ambiguous {
         name: wire::ModuleName,
-        repositories: Vec<wire::Repository>,
+        sources: Vec<wire::ModuleSource>,
     },
     MissingPlacement(wire::Kind),
 }
@@ -117,8 +116,7 @@ pub struct FurnishPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotChange {
-    pub repository: wire::Repository,
-    pub revision: wire::SourceRevision,
+    pub source_state: emission::SourceState,
     pub changed: Vec<wire::ModuleName>,
     pub retry_workspaces: Vec<wire::Workspace>,
 }
@@ -133,12 +131,12 @@ pub struct SuccessfulPublication {
 
 #[derive(Clone, Debug)]
 struct IndexedModule {
-    source: ModuleSource,
+    source: ModuleFile,
 }
 
 #[derive(Clone, Debug)]
-struct RepositoryIndex {
-    revision: wire::SourceRevision,
+struct SourceIndex {
+    source_state: emission::SourceState,
     modules: HashMap<wire::ModuleName, IndexedModule>,
 }
 
@@ -160,13 +158,13 @@ struct PendingPublication {
 /// Belief's in-memory domain state.
 #[derive(Default)]
 pub struct BeliefCore {
-    repositories: HashMap<wire::Repository, RepositoryIndex>,
+    sources: HashMap<wire::ModuleSource, SourceIndex>,
     workspaces: HashMap<wire::Workspace, WorkspaceRecord>,
 }
 
-/// A core that takes in what its repositories hold.
+/// A core that takes in what its sources hold.
 pub trait SourceObserving {
-    /// Atomically replaces one repository's observed index after validating the
+    /// Atomically replaces one source's observed index after validating the
     /// entire snapshot.  An invalid snapshot leaves the prior observation intact.
     fn observe(&mut self, snapshot: SourceSnapshot) -> Result<SnapshotChange, SnapshotError>;
 
@@ -176,13 +174,14 @@ pub trait SourceObserving {
 
 impl SourceObserving for BeliefCore {
     fn observe(&mut self, snapshot: SourceSnapshot) -> Result<SnapshotChange, SnapshotError> {
-        let replacement = RepositoryIndex::try_from(&snapshot)?;
-        let previous = self.repositories.get(&snapshot.repository);
+        let source = snapshot.source_state.module_source();
+        let replacement = SourceIndex::try_from(&snapshot)?;
+        let previous = self.sources.get(&source);
         let changed = replacement.changed_names(previous);
         let affected: HashSet<_> = changed.iter().cloned().collect();
 
-        self.repositories
-            .insert(snapshot.repository.clone(), replacement);
+        self.sources.insert(source, replacement);
+        let source_state = snapshot.source_state;
 
         let mut retry_workspaces: Vec<_> = self
             .workspaces
@@ -190,12 +189,12 @@ impl SourceObserving for BeliefCore {
             .filter(|(_, record)| {
                 record.requested.iter().any(|name| affected.contains(name))
                     || record.successful.as_ref().is_some_and(|successful| {
-                        successful
-                            .source_revisions
-                            .iter()
-                            .any(|(repository, revision)| {
-                                repository == &snapshot.repository && revision != &snapshot.revision
+                        source_state.repository_state().is_some_and(|state| {
+                            successful.source_revisions.iter().any(|(repository, revision)| {
+                                repository == &state.repository
+                                    && revision != &state.source_revision
                             })
+                        })
                     })
             })
             .map(|(workspace, _)| workspace.clone())
@@ -203,28 +202,20 @@ impl SourceObserving for BeliefCore {
         retry_workspaces.sort_by_key(|workspace| workspace.sort_key());
 
         Ok(SnapshotChange {
-            repository: snapshot.repository,
-            revision: snapshot.revision,
+            source_state,
             changed,
             retry_workspaces,
         })
     }
 
     fn repository_states(&self) -> Vec<wire::RepositoryState> {
-        let mut states: Vec<_> = self
-            .repositories
-            .iter()
-            .map(|(repository, index)| wire::RepositoryState {
-                repository: repository.clone(),
-                source_revision: index.revision.clone(),
-            })
-            .collect();
-        states.sort_by_key(|state| state.repository.sort_key());
-        states
+        self.sources.all_revisions().into_iter()
+            .map(|(repository, source_revision)| wire::RepositoryState { repository, source_revision })
+            .collect()
     }
 }
 
-/// A core that names the modules its repositories hold.
+/// A core that names the modules its sources hold.
 pub trait ModuleResolving {
     /// Which of the requested modules are found and which are missing.
     fn resolve(&self, requested: &[wire::ModuleName]) -> Result<wire::Resolution, ResolveError>;
@@ -254,39 +245,39 @@ impl ModuleResolving for BeliefCore {
     }
 }
 
-/// A core that finds each requested module in the repository that holds it.
+/// A core that finds each requested module in the source that holds it.
 trait SourceResolving {
-    /// The repository and module for each requested name, none where it is absent.
+    /// The tagged source and module for each requested name, none where it is absent.
     fn resolve_sources<'a>(
         &'a self,
         requested: &[wire::ModuleName],
-    ) -> Result<Vec<Option<(&'a wire::Repository, &'a IndexedModule)>>, ResolveError>;
+    ) -> Result<Vec<Option<(&'a wire::ModuleSource, &'a IndexedModule)>>, ResolveError>;
 }
 
 impl SourceResolving for BeliefCore {
     fn resolve_sources<'a>(
         &'a self,
         requested: &[wire::ModuleName],
-    ) -> Result<Vec<Option<(&'a wire::Repository, &'a IndexedModule)>>, ResolveError> {
+    ) -> Result<Vec<Option<(&'a wire::ModuleSource, &'a IndexedModule)>>, ResolveError> {
         requested
             .iter()
             .map(|name| {
                 let mut matches: Vec<_> = self
-                    .repositories
+                    .sources
                     .iter()
-                    .filter_map(|(repository, index)| {
-                        index.modules.get(name).map(|module| (repository, module))
+                    .filter_map(|(source, index)| {
+                        index.modules.get(name).map(|module| (source, module))
                     })
                     .collect();
-                matches.sort_by_key(|(repository, _)| repository.sort_key());
+                matches.sort_by(|(left, _), (right, _)| left.cmp_source(right));
                 match matches.len() {
                     0 => Ok(None),
                     1 => Ok(matches.pop()),
                     _ => Err(ResolveError::Ambiguous {
                         name: name.clone(),
-                        repositories: matches
+                        sources: matches
                             .into_iter()
-                            .map(|(repository, _)| repository.clone())
+                            .map(|(source, _)| source.clone())
                             .collect(),
                     }),
                 }
@@ -380,7 +371,7 @@ impl WorkspaceFurnishing for BeliefCore {
             .filter_map(|(name, item)| item.is_none().then_some(name.clone()))
             .collect();
         let image = WorkspaceImage::build(&resolved, defaults)?;
-        let source_revisions = self.repositories.all_revisions();
+        let source_revisions = self.sources.all_revisions();
         let generation_id = image.generation_id(&workspace);
 
         Ok(FurnishPlan {
@@ -405,7 +396,6 @@ impl WorkspaceFurnishing for BeliefCore {
         if !self.plan_is_current(plan) {
             return Err(PublicationPlanError::StalePlan);
         }
-
         let prior = self
             .workspaces
             .get(&plan.workspace)
@@ -574,7 +564,7 @@ impl PublicationCommitting for BeliefCore {
         let Ok(image) = WorkspaceImage::build(&resolved, &plan.placement_defaults) else { return false };
         plan.image == image
             && plan.generation_id == image.generation_id(&plan.workspace)
-            && plan.source_revisions == self.repositories.all_revisions()
+            && plan.source_revisions == self.sources.all_revisions()
     }
 
     fn commit_pending(
@@ -661,7 +651,7 @@ impl RetryJudging for BeliefCore {
         if self.resolve_sources(&record.requested).is_err() {
             return true;
         }
-        let current = self.repositories.all_revisions();
+        let current = self.sources.all_revisions();
         successful.source_revisions != current
             || record.last_found.len() + record.last_missing.len() != record.requested.len()
             || self.resolve(&record.requested).is_ok_and(|resolution| {
@@ -694,12 +684,11 @@ impl PathFurnishing for wire::Workspace {
 impl From<emission::SourceSnapshot> for SourceSnapshot {
     fn from(snapshot: emission::SourceSnapshot) -> Self {
         Self {
-            repository: snapshot.repository,
-            revision: snapshot.source_revision,
+            source_state: snapshot.source_state,
             modules: snapshot
-                .module_source_vector
+                .module_file_vector
                 .into_iter()
-                .map(|module| ModuleSource {
+                .map(|module| ModuleFile {
                     name: module.module_name,
                     relative_path: module.relative_path,
                     placement: module.placement_option,
@@ -832,7 +821,7 @@ impl PathChecking for str {
     }
 }
 
-impl TryFrom<&SourceSnapshot> for RepositoryIndex {
+impl TryFrom<&SourceSnapshot> for SourceIndex {
     type Error = SnapshotError;
 
     fn try_from(snapshot: &SourceSnapshot) -> Result<Self, SnapshotError> {
@@ -856,13 +845,13 @@ impl TryFrom<&SourceSnapshot> for RepositoryIndex {
                 .is_some()
             {
                 return Err(SnapshotError::DuplicateModule {
-                    repository: snapshot.repository.clone(),
+                    source: snapshot.source_state.module_source(),
                     name: source.name.clone(),
                 });
             }
         }
-        Ok(RepositoryIndex {
-            revision: snapshot.revision.clone(),
+        Ok(SourceIndex {
+            source_state: snapshot.source_state.clone(),
             modules,
         })
     }
@@ -913,11 +902,11 @@ impl KindNaming for wire::Kind {
 /// An observed repository compared with the one it replaces.
 trait IndexComparing {
     /// The names of the modules added, removed or changed since the previous index, in module order.
-    fn changed_names(&self, previous: Option<&RepositoryIndex>) -> Vec<wire::ModuleName>;
+    fn changed_names(&self, previous: Option<&SourceIndex>) -> Vec<wire::ModuleName>;
 }
 
-impl IndexComparing for RepositoryIndex {
-    fn changed_names(&self, previous: Option<&RepositoryIndex>) -> Vec<wire::ModuleName> {
+impl IndexComparing for SourceIndex {
+    fn changed_names(&self, previous: Option<&SourceIndex>) -> Vec<wire::ModuleName> {
         let mut names: HashSet<_> = self.modules.keys().cloned().collect();
         if let Some(previous) = previous {
             names.extend(previous.modules.keys().cloned());
@@ -943,14 +932,14 @@ trait ImageBuilding: Sized {
     /// The image of the resolved modules: system prompt modules joined, skills kept apart,
     /// each placed as its own placement or its kind's default says.
     fn build(
-        resolved: &[Option<(&wire::Repository, &IndexedModule)>],
+        resolved: &[Option<(&wire::ModuleSource, &IndexedModule)>],
         defaults: &HashMap<wire::Kind, wire::Placement>,
     ) -> Result<Self, ResolveError>;
 }
 
 impl ImageBuilding for WorkspaceImage {
     fn build(
-        resolved: &[Option<(&wire::Repository, &IndexedModule)>],
+        resolved: &[Option<(&wire::ModuleSource, &IndexedModule)>],
         defaults: &HashMap<wire::Kind, wire::Placement>,
     ) -> Result<Self, ResolveError> {
         let mut prompt_modules = Vec::new();
@@ -994,17 +983,21 @@ impl ImageBuilding for WorkspaceImage {
     }
 }
 
-/// The observed repositories, by name.
+/// The repository revisions observed among all sources.
 trait RevisionListing {
     /// Every repository with its observed revision, in repository order.
     fn all_revisions(&self) -> Vec<(wire::Repository, wire::SourceRevision)>;
 }
 
-impl RevisionListing for HashMap<wire::Repository, RepositoryIndex> {
+impl RevisionListing for HashMap<wire::ModuleSource, SourceIndex> {
     fn all_revisions(&self) -> Vec<(wire::Repository, wire::SourceRevision)> {
         let mut revisions: Vec<_> = self
-            .iter()
-            .map(|(repository, index)| (repository.clone(), index.revision.clone()))
+            .values()
+            .filter_map(|index| {
+                index.source_state.repository_state().map(|state| {
+                    (state.repository.clone(), state.source_revision.clone())
+                })
+            })
             .collect();
         revisions.sort_by_key(|(repository, _)| repository.sort_key());
         revisions
@@ -1088,6 +1081,28 @@ impl SortKeyed for wire::Repository {
     }
 }
 
+/// A source order that keeps source kind and path as typed data.
+trait SourceOrdering {
+    /// Repository sources precede directory sources, then sort by their actual paths.
+    fn cmp_source(&self, other: &Self) -> std::cmp::Ordering;
+}
+
+impl SourceOrdering for wire::ModuleSource {
+    fn cmp_source(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Greater, Less};
+        match (self, other) {
+            (wire::ModuleSource::Repository(left), wire::ModuleSource::Repository(right)) => {
+                left.cmp(right)
+            }
+            (wire::ModuleSource::Repository(_), wire::ModuleSource::Directory(_)) => Less,
+            (wire::ModuleSource::Directory(_), wire::ModuleSource::Repository(_)) => Greater,
+            (wire::ModuleSource::Directory(left), wire::ModuleSource::Directory(right)) => {
+                left.cmp(right)
+            }
+        }
+    }
+}
+
 impl SortKeyed for wire::Workspace {
     fn sort_key(&self) -> String {
         self.0 .0.clone()
@@ -1127,7 +1142,19 @@ mod tests {
     }
 
     fn repo(path: &str) -> wire::Repository {
-        wire::Repository(wire::RepositoryPath(path.into()))
+        wire::Repository(wire::Path(path.into()))
+    }
+
+    fn repository_source(path: &str) -> wire::ModuleSource {
+        wire::ModuleSource::Repository(wire::Path(path.into()))
+    }
+
+    fn directory_source(path: &str) -> wire::ModuleSource {
+        wire::ModuleSource::Directory(wire::Path(path.into()))
+    }
+
+    fn directory_state(path: &str) -> emission::SourceState {
+        emission::SourceState::Directory(wire::Path(path.into()))
     }
 
     fn workspace(path: &str) -> wire::Workspace {
@@ -1140,11 +1167,31 @@ mod tests {
         modules: Vec<(wire::ModuleName, &[u8])>,
     ) -> SourceSnapshot {
         SourceSnapshot {
-            repository: repo(repository),
-            revision: wire::SourceRevision(revision.into()),
+            source_state: emission::SourceState::Repository(wire::RepositoryState {
+                repository: repo(repository),
+                source_revision: wire::SourceRevision(revision.into()),
+            }),
             modules: modules
                 .into_iter()
-                .map(|(name, bytes)| ModuleSource {
+                .map(|(name, bytes)| ModuleFile {
+                    relative_path: wire::RelativePath(name.expected_path()),
+                    placement: None,
+                    name,
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    fn directory_snapshot(
+        directory: &str,
+        modules: Vec<(wire::ModuleName, &[u8])>,
+    ) -> SourceSnapshot {
+        SourceSnapshot {
+            source_state: directory_state(directory),
+            modules: modules
+                .into_iter()
+                .map(|(name, bytes)| ModuleFile {
                     relative_path: wire::RelativePath(name.expected_path()),
                     placement: None,
                     name,
@@ -1325,13 +1372,65 @@ mod tests {
             error,
             ResolveError::Ambiguous {
                 name: vision,
-                repositories: vec![repo("/a"), repo("/b")]
+                sources: vec![repository_source("/a"), repository_source("/b")]
             }
         );
         let success = core.successful_publication(&workspace("/w")).unwrap();
         assert_eq!(success.generation_id, published.generation_id);
         assert_eq!(success.publication_revision, wire::PublicationRevision(1));
         assert_eq!(core.retry_workspaces(), vec![workspace("/w")]);
+    }
+
+    #[test]
+    fn equal_repository_and_directory_paths_remain_distinct_ambiguous_sources() {
+        let vision = name(wire::Kind::Vision, "nexus");
+        let mut core = BeliefCore::default();
+        core.observe(snapshot("/same", "r1", vec![(vision.clone(), b"repo")]))
+            .unwrap();
+        core.observe(directory_snapshot("/same", vec![(vision.clone(), b"directory")]))
+            .unwrap();
+
+        assert_eq!(
+            core.resolve(std::slice::from_ref(&vision)),
+            Err(ResolveError::Ambiguous {
+                name: vision,
+                sources: vec![repository_source("/same"), directory_source("/same")],
+            })
+        );
+    }
+
+    #[test]
+    fn directory_sources_are_indexed_but_only_repositories_are_reported_as_provenance() {
+        let spirit = name(wire::Kind::Spirit, "core");
+        let vision = name(wire::Kind::Vision, "nexus");
+        let mut core = BeliefCore::default();
+        core.observe(snapshot("/repo", "r1", vec![(spirit.clone(), b"repo")]))
+            .unwrap();
+        core.observe(directory_snapshot("/directory", vec![(vision.clone(), b"directory")]))
+            .unwrap();
+
+        assert_eq!(
+            core.repository_states(),
+            vec![wire::RepositoryState {
+                repository: repo("/repo"),
+                source_revision: wire::SourceRevision("r1".into()),
+            }]
+        );
+        let plan = core
+            .prepare_furnish(request("/w", vec![vision, spirit]))
+            .unwrap();
+        assert_eq!(
+            plan.source_revisions,
+            vec![(repo("/repo"), wire::SourceRevision("r1".into()))]
+        );
+        let publication = core.begin_publication(&plan, publication_context()).unwrap();
+        assert_eq!(
+            publication.repository_states.0,
+            vec![wire::RepositoryState {
+                repository: repo("/repo"),
+                source_revision: wire::SourceRevision("r1".into()),
+            }]
+        );
     }
 
     #[test]
@@ -1402,6 +1501,22 @@ mod tests {
             vec![(repo("/r"), wire::SourceRevision("one".into()))]
         );
         assert_eq!(core.retry_workspaces(), vec![workspace("/w")]);
+    }
+
+    #[test]
+    fn adding_an_unrelated_repository_does_not_retry_a_current_workspace() {
+        let vision = name(wire::Kind::Vision, "nexus");
+        let mut core = BeliefCore::default();
+        core.observe(snapshot("/a", "a1", vec![(vision.clone(), b"vision")]))
+            .unwrap();
+        let plan = core
+            .prepare_furnish(request("/w", vec![vision]))
+            .unwrap();
+        publish(&mut core, &plan);
+
+        let change = core.observe(snapshot("/b", "b1", vec![])).unwrap();
+        assert!(change.changed.is_empty());
+        assert!(change.retry_workspaces.is_empty());
     }
 
     #[test]

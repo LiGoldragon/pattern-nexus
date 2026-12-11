@@ -20,7 +20,7 @@ pub trait Carried: Emitted {
     fn answered(outcome: emission::Outcome) -> Option<Self::Outcome>;
 }
 
-impl Carried for wire::Repository {
+impl Carried for wire::ModuleSource {
     fn carried(self) -> emission::Emission {
         emission::Emission::Snapshot(self)
     }

@@ -1,5 +1,28 @@
 # Upgrades
 
+## 1.5.0 to 1.6.0 — register a directory of working files
+
+Not deployed until the shared translator admits emissions from its paired
+Nexus alone (d827). Until then its public socket admits any peer that can open
+it, and an emission names the executable the translator runs (gws4). This holds
+for 1.5.0 as well.
+
+Upgrade the pair and its clients together: the ordinary contract is 0.9.0 and
+the meta contract is 1.5.1 (pin only). Register now takes a tagged module
+source and Registered returns that same source. For a repository, use
+`Register.Repository./example/modules`; its committed main is still watched.
+For a directory, use `Register.Directory./example/modules`: it is read once
+as it stands, without Git. Register it again to read new bytes. It installs no
+watch, has no synthetic Git revision, and sends no Changed event when edited.
+Placement, ambiguous names and module-file nesting are common to both kinds.
+
+On open, the `belief-sources` record family upgrades from version 1 to 2.
+Every old source retains its owner, repository path, Git revision and module
+files. Repository row keys are unchanged. Directory keys use a disjoint
+namespace, so a repository and directory at the same path can coexist.
+Workspace records, published manifests and the kernel schema stay at their
+existing formats. The 1.4.x Nexus-state upgrade still runs on open when needed.
+
 ## 1.4.5 to 1.5.0 — the nine dead settings leave; the store is upgraded on open
 
 The pair takes meta-signal-belief-nexus 1.5.0. The nine settings that chose

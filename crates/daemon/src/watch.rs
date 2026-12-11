@@ -167,7 +167,7 @@ mod tests {
             &["commit", "-q", "--allow-empty", "-m", "first"],
         );
         let watch = Arc::new(RepositoryWatch::new().unwrap());
-        watch.watch(&wire::Repository(wire::RepositoryPath(
+        watch.watch(&wire::Repository(wire::Path(
             repository.path().to_string_lossy().into_owned(),
         )));
         let waiting = Arc::clone(&watch);

@@ -243,7 +243,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     let repository = tree.path().join("beliefs");
     repository_fixture(&repository);
-    let registered = tree.public(&format!("Register.«{}»", repository.display()));
+    let registered = tree.public(&format!("Register.Repository.«{}»", repository.display()));
     assert!(matches!(registered.as_slice(), [public::Output::Registered(_)]), "{registered:?}");
     let first = tree.path().join("first");
     let furnished = tree.public(&furnish(&first));
@@ -306,6 +306,70 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
     };
     assert_eq!(resolution.found.0.len(), 1, "the registered repository survived the restart");
     stop(restarted);
+}
+
+#[test]
+fn a_plain_directory_is_furnished_as_a_snapshot_until_explicitly_reregistered() {
+    let tree = Tree::new();
+    let launcher = tree.launch();
+    let source_path = tree.path().join("plain-directory");
+    let module_path = source_path.join("vision/directory-witness/0.md");
+    std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+    std::fs::write(&module_path, "DIRECTORY_FIRST_WITNESS\n").unwrap();
+    assert!(!source_path.join(".git").exists(), "fixture is deliberately not a Git repository");
+
+    let source = public::ModuleSource::Directory(public::Path(source_path.to_string_lossy().into_owned()));
+    assert_eq!(
+        tree.public(&format!("Register.Directory.«{}»", source_path.display())),
+        vec![public::Output::Registered(source.clone())],
+        "the real CLI and pair transport preserve the Directory tag"
+    );
+
+    let furnish_directory = |workspace: &Path| {
+        std::fs::create_dir_all(workspace).unwrap();
+        format!("Furnish.{{ «{}» Codex [ {{ Vision directory-witness 0 }} ] }}", workspace.display())
+    };
+    let read_witness = |furnished: &public::FurnishedWorkspace| {
+        let skill = PathBuf::from(&furnished.furnished_paths.skills_path.0)
+            .join("vision-directory-witness-0/SKILL.md");
+        std::fs::read_to_string(skill).unwrap()
+    };
+
+    let first_workspace = tree.path().join("first-directory-workspace");
+    let first = tree.public(&furnish_directory(&first_workspace));
+    let [public::Output::Furnished(first)] = first.as_slice() else {
+        panic!("the first directory snapshot furnishes: {first:?}")
+    };
+    let first_witness = read_witness(first);
+    assert!(first_witness.contains("DIRECTORY_FIRST_WITNESS"), "{first_witness}");
+
+    // A later filesystem edit is not itself an event: even a new workspace is furnished
+    // from the immutable bytes Directory registration captured.
+    std::fs::write(&module_path, "DIRECTORY_SECOND_WITNESS\n").unwrap();
+    let second_workspace = tree.path().join("second-directory-workspace");
+    let second = tree.public(&furnish_directory(&second_workspace));
+    let [public::Output::Furnished(second)] = second.as_slice() else {
+        panic!("an unregistered edit does not disturb the directory snapshot: {second:?}")
+    };
+    let second_witness = read_witness(second);
+    assert!(second_witness.contains("DIRECTORY_FIRST_WITNESS"), "{second_witness}");
+    assert!(!second_witness.contains("DIRECTORY_SECOND_WITNESS"), "{second_witness}");
+
+    assert_eq!(
+        tree.public(&format!("Register.Directory.«{}»", source_path.display())),
+        vec![public::Output::Registered(source)],
+        "only explicit registration refreshes a directory snapshot"
+    );
+    let third_workspace = tree.path().join("third-directory-workspace");
+    let third = tree.public(&furnish_directory(&third_workspace));
+    let [public::Output::Furnished(third)] = third.as_slice() else {
+        panic!("the explicitly refreshed directory snapshot furnishes: {third:?}")
+    };
+    let third_witness = read_witness(third);
+    assert!(third_witness.contains("DIRECTORY_SECOND_WITNESS"), "{third_witness}");
+    assert!(!third_witness.contains("DIRECTORY_FIRST_WITNESS"), "{third_witness}");
+
+    stop(launcher);
 }
 
 #[test]

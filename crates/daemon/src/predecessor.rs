@@ -50,7 +50,7 @@ impl UpgradeFrom<NexusState> for crate::matrix::NexusState {
     fn upgrade_from(predecessor: NexusState) -> Decision<Self, Self::Refusal> {
         let configuration = predecessor.configuration;
         let git_executable_option = configuration.translator_sets.0.into_iter().find_map(|set| match set {
-            meta_1_4::Set::GitExecutable(path) => Some(emission_belief_nexus::GitExecutable(path)),
+            meta_1_4::Set::GitExecutable(path) => Some(emission_belief_nexus::GitExecutable(signal_belief_nexus::ExecutablePath(path.0))),
             _ => None,
         });
         Decision::Ready(Self {
@@ -67,6 +67,40 @@ impl UpgradeFrom<NexusState> for crate::matrix::NexusState {
             },
             cleanup_maintenance_vector: predecessor.cleanup_maintenance_vector,
             event_sequence: predecessor.event_sequence,
+        })
+    }
+}
+
+/// The source family through 1.5: an owner and a repository snapshot. The old ModuleSource
+/// entry and today's ModuleFile have exactly the same four fields and archives; only their
+/// name changed. The source selector did not exist in these bytes.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub owner: signal_belief_nexus::Owner,
+    pub source_snapshot: RepositorySnapshot,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RepositorySnapshot {
+    pub repository: signal_belief_nexus::Repository,
+    pub source_revision: signal_belief_nexus::SourceRevision,
+    pub module_files: Vec<emission_belief_nexus::ModuleFile>,
+}
+
+impl UpgradeFrom<Source> for crate::matrix::Source {
+    type Refusal = std::convert::Infallible;
+
+    fn upgrade_from(previous: Source) -> Decision<Self, Self::Refusal> {
+        let snapshot = previous.source_snapshot;
+        Decision::Ready(Self {
+            owner: previous.owner,
+            source_snapshot: emission_belief_nexus::SourceSnapshot {
+                source_state: emission_belief_nexus::SourceState::Repository(signal_belief_nexus::RepositoryState {
+                    repository: snapshot.repository,
+                    source_revision: snapshot.source_revision,
+                }),
+                module_file_vector: snapshot.module_files,
+            },
         })
     }
 }

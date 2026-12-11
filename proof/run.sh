@@ -45,7 +45,7 @@ done
 
 meta="$("$pkg/bin/belief-meta" 'Configure.{ None GenerationRetention.KeepAll }')"
 [[ "$meta" == Configured.*Ready* ]]
-registered="$("$pkg/bin/belief" "Register.«$repository»")"
+registered="$("$pkg/bin/belief" "Register.Repository.«$repository»")"
 [[ "$registered" == Registered.* ]]
 modules='[ { Spirit core 0 } { Knowledge witness 0 } { Vision override 0 } ]'
 codex_furnished="$("$pkg/bin/belief" "Furnish.{ «$codex_workspace» Codex $modules }")"

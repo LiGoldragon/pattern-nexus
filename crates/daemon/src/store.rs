@@ -24,7 +24,8 @@ use std::path::Path;
 const SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1);
 const SOURCES_TABLE: TableName = TableName::new("belief_sources_1");
 const SOURCES_FAMILY: &str = "belief-sources";
-const SOURCES_SCHEMA: &str = "belief-sources-1";
+const SOURCES_SCHEMA: &str = "belief-sources-2";
+const PREDECESSOR_SOURCES_SCHEMA: &str = "belief-sources-1";
 const WORKSPACES_TABLE: TableName = TableName::new("belief_workspaces_1");
 const WORKSPACES_FAMILY: &str = "belief-workspaces";
 const WORKSPACES_SCHEMA: &str = "belief-workspaces-1";
@@ -68,7 +69,12 @@ pub trait Kept:
 
 impl EngineRecord for Source {
     fn record_key(&self) -> RecordKey {
-        RecordKey::new(self.source_snapshot.repository.0 .0.clone())
+        match &self.source_snapshot.source_state {
+            // The engine upgrades a row at its existing key. Preserve every old repository key.
+            emission_belief_nexus::SourceState::Repository(state) => RecordKey::new(state.repository.0 .0.clone()),
+            // NUL cannot occur in a filesystem path: these two key spaces never overlap.
+            emission_belief_nexus::SourceState::Directory(path) => RecordKey::new(format!("\0{}", path.0)),
+        }
     }
 }
 
@@ -77,9 +83,19 @@ impl Kept for Source {
         TableDescriptor::new(
             SOURCES_TABLE,
             FamilyName::new(SOURCES_FAMILY),
-            SchemaHash::for_label(SOURCES_SCHEMA),
-        )
+            Self::schema_hash(),
+        ).with_predecessor::<predecessor::Source>()
     }
+}
+
+impl MatrixDefinition for Source {
+    fn matrix_version() -> MatrixVersion { MatrixVersion::new(2) }
+    fn schema_hash() -> SchemaHash { SchemaHash::for_label(SOURCES_SCHEMA) }
+}
+
+impl MatrixDefinition for predecessor::Source {
+    fn matrix_version() -> MatrixVersion { MatrixVersion::new(1) }
+    fn schema_hash() -> SchemaHash { SchemaHash::for_label(PREDECESSOR_SOURCES_SCHEMA) }
 }
 
 impl EngineRecord for WorkspaceState {
@@ -151,20 +167,20 @@ impl NexusStateOfImage for MemoryImage {
 
 /// The image the Matrix's records make.
 pub trait ImageOfRecords {
-    fn image(nexus: NexusState, repositories: Vec<Source>, workspaces: Vec<WorkspaceState>)
+    fn image(nexus: NexusState, sources: Vec<Source>, workspaces: Vec<WorkspaceState>)
         -> Self;
 }
 
 impl ImageOfRecords for MemoryImage {
     fn image(
         nexus: NexusState,
-        repositories: Vec<Source>,
+        sources: Vec<Source>,
         workspaces: Vec<WorkspaceState>,
     ) -> Self {
         Self {
             owner: nexus.owner,
             configuration: nexus.configuration,
-            repositories,
+            sources,
             workspaces,
             cleanup_maintenance: nexus.cleanup_maintenance_vector,
             next_event_sequence: nexus.event_sequence.0,
@@ -187,6 +203,25 @@ pub trait MatrixOpening: Sized {
     fn open(path: &Path) -> Result<Self, MemoryError>;
 }
 
+/// Both stored families have total typed upgrades.
+trait UpgradedTable<Record> {
+    fn table(self) -> Result<TableReference<Record>, MemoryError>;
+}
+
+impl<Record> UpgradedTable<Record> for UpgradeOutcome<Record, std::convert::Infallible> {
+    fn table(self) -> Result<TableReference<Record>, MemoryError> {
+        match self {
+            Self::Upgraded(receipt) => Ok(receipt.table()),
+            Self::AlreadyCurrent(table) => Ok(table),
+            Self::Refused(refusal) => match *refusal.reason() {},
+            Self::Failed(failure) => {
+                eprintln!("Belief Matrix upgrade: {failure:?}");
+                Err(MemoryError::Unavailable)
+            }
+        }
+    }
+}
+
 impl MatrixOpening for BeliefMatrix {
     fn open(path: &Path) -> Result<Self, MemoryError> {
         let mut engine = Engine::open(
@@ -196,20 +231,11 @@ impl MatrixOpening for BeliefMatrix {
                 .with_family(&NexusState::descriptor()),
         )
         .map_err(|_| MemoryError::Unavailable)?;
-        let sources = engine
-            .register_table(Source::descriptor())
-            .map_err(|_| MemoryError::Unavailable)?;
+        let sources = engine.upgrade_table::<predecessor::Source, Source>(Source::descriptor()).table()?;
         let workspaces = engine
             .register_table(WorkspaceState::descriptor())
             .map_err(|_| MemoryError::Unavailable)?;
-        // A store 1.4.x wrote holds the predecessor record: it is upgraded here, in one commit,
-        // and the other two tables are left as they are.
-        let nexus = match engine.upgrade_table::<predecessor::NexusState, NexusState>(NexusState::descriptor()) {
-            UpgradeOutcome::Upgraded(receipt) => receipt.table(),
-            UpgradeOutcome::AlreadyCurrent(table) => table,
-            UpgradeOutcome::Refused(refusal) => match *refusal.reason() {},
-            UpgradeOutcome::Failed(_) => return Err(MemoryError::Unavailable),
-        };
+        let nexus = engine.upgrade_table::<predecessor::NexusState, NexusState>(NexusState::descriptor()).table()?;
         Ok(Self {
             engine,
             sources,
@@ -265,8 +291,8 @@ impl MemoryStore for BeliefMatrix {
         };
         let no_sources = Vec::new();
         commit = Changes::new(
-            held.map_or(&no_sources, |before| &before.repositories),
-            &image.repositories,
+            held.map_or(&no_sources, |before| &before.sources),
+            &image.sources,
         )
         .into_commit(commit, self.sources);
         let no_workspaces = Vec::new();
@@ -338,6 +364,16 @@ mod tests {
         }
     }
 
+    impl EngineRecord for predecessor::Source {
+        fn record_key(&self) -> RecordKey {
+            RecordKey::new(self.source_snapshot.repository.0 .0.clone())
+        }
+    }
+
+    fn original_sources() -> TableDescriptor<predecessor::Source> {
+        TableDescriptor::new(SOURCES_TABLE, FamilyName::new(SOURCES_FAMILY), predecessor::Source::schema_hash())
+    }
+
     fn git() -> wire::ExecutablePath {
         wire::ExecutablePath("/example/bin/git".into())
     }
@@ -362,7 +398,7 @@ mod tests {
                 nexus_transport_timeout_option: Some(predecessor::NexusTransportTimeout(meta_1_4::Timeout(70_000))),
                 translator_sets: predecessor::TranslatorSets(vec![
                     meta_1_4::Set::CallTimeout(meta_1_4::Timeout(70_000)),
-                    meta_1_4::Set::GitExecutable(git()),
+                    meta_1_4::Set::GitExecutable(signal_belief_nexus_0_8::ExecutablePath(git().0)),
                     meta_1_4::Set::NexusSocket(meta_1_4::SocketPath("/run/example/belief.sock".into())),
                 ]),
             },
@@ -380,12 +416,12 @@ mod tests {
         );
         let mut engine = Engine::open(
             EngineOpen::new(path, SCHEMA_VERSION)
-                .with_family(&Source::descriptor())
+                .with_family(&original_sources())
                 .with_family(&WorkspaceState::descriptor())
                 .with_family(&predecessor_descriptor),
         )
         .unwrap();
-        engine.register_table(Source::descriptor()).unwrap();
+        engine.register_table(original_sources()).unwrap();
         engine.register_table(WorkspaceState::descriptor()).unwrap();
         let nexus = engine.register_table(predecessor_descriptor).unwrap();
         engine.commit_atomic(engine.begin_atomic_commit().assert(nexus, state)).unwrap();
@@ -412,9 +448,64 @@ mod tests {
         assert_eq!(upgraded.owner, old.owner);
         assert_eq!(upgraded.configuration, expected);
         assert_eq!(upgraded.next_event_sequence, old.event_sequence.0);
-        assert!(upgraded.repositories.is_empty() && upgraded.workspaces.is_empty());
+        assert!(upgraded.sources.is_empty() && upgraded.workspaces.is_empty());
 
         let reopened = BeliefMatrix::open(&path).unwrap().load().unwrap();
         assert_eq!(reopened, Some(upgraded), "a second open finds the store already current");
     }
+    #[test]
+    fn upgraded_repository_keeps_its_key_when_a_directory_has_the_same_path() {
+        use emission_belief_nexus::{ModuleFile, SourceSnapshot, SourceState};
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join("belief.matrix");
+        let old_nexus = predecessor_state();
+        write_predecessor(&file, old_nexus.clone());
+        let path = wire::Path("/example/modules".into());
+        let owner = old_nexus.owner;
+        let module = ModuleFile {
+            module_name: wire::ModuleName { kind: wire::Kind::Spirit, subject: wire::Subject("same".into()), version: wire::Version(1) },
+            relative_path: wire::RelativePath("spirit/same/1.md".into()),
+            placement_option: Some(wire::Placement::SystemPrompt),
+            content: emission_belief_nexus::Content("committed bytes".into()),
+        };
+        {
+            let old_descriptor = TableDescriptor::<predecessor::NexusState>::new(
+                NEXUS_TABLE, FamilyName::new(NEXUS_FAMILY), predecessor::NexusState::schema_hash());
+            let mut engine = Engine::open(EngineOpen::new(&file, SCHEMA_VERSION)
+                .with_family(&original_sources()).with_family(&WorkspaceState::descriptor())
+                .with_family(&old_descriptor)).unwrap();
+            let table = engine.register_table(original_sources()).unwrap();
+            let old = predecessor::Source { owner: owner.clone(), source_snapshot: predecessor::RepositorySnapshot {
+                repository: wire::Repository(path.clone()), source_revision: wire::SourceRevision("before".into()),
+                module_files: vec![module.clone()],
+            }};
+            engine.commit_atomic(engine.begin_atomic_commit().assert(table, old)).unwrap();
+        }
+        let mut store = BeliefMatrix::open(&file).unwrap();
+        let mut image = store.load().unwrap().unwrap();
+        let [repository] = &mut image.sources[..] else { panic!("one old source") };
+        assert_eq!(repository.owner, owner);
+        assert_eq!(repository.source_snapshot.module_file_vector, vec![module]);
+        let SourceState::Repository(state) = &mut repository.source_snapshot.source_state else { panic!("the old source was a repository") };
+        assert_eq!(state.repository.0, path);
+        assert_eq!(state.source_revision.0, "before");
+        state.source_revision = wire::SourceRevision("after".into());
+        let updated_repository = repository.clone();
+        let directory = Source { owner, source_snapshot: SourceSnapshot {
+            source_state: SourceState::Directory(path), module_file_vector: Vec::new(),
+        }};
+        image.sources.push(directory.clone());
+        store.store(&image).unwrap();
+        drop(store);
+        let mut reopened = BeliefMatrix::open(&file).unwrap();
+        let mut image = reopened.load().unwrap().unwrap();
+        assert_eq!(image.sources.len(), 2);
+        assert!(image.sources.contains(&updated_repository));
+        assert!(image.sources.contains(&directory));
+        image.sources.retain(|source| source != &directory);
+        reopened.store(&image).unwrap();
+        drop(reopened);
+        assert_eq!(BeliefMatrix::open(&file).unwrap().load().unwrap().unwrap().sources, vec![updated_repository]);
+    }
+
 }

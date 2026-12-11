@@ -305,9 +305,9 @@ fn direct_peer_child() {
     let socket = Path::new(&socket);
     let authorized = std::env::var_os("BELIEF_DIRECT_PEER_AUTHORIZED").is_some();
     if authorized {
-        let repository = wire::Repository(wire::RepositoryPath(std::env::var("BELIEF_DIRECT_REPOSITORY").unwrap()));
-        let response = public(socket, caller.clone(), wire::Input::Register(repository));
-        assert!(matches!(response, wire::Output::Registered(_)), "configured direct Register failed: {response:?}");
+        let repository = wire::ModuleSource::Repository(wire::Path(std::env::var("BELIEF_DIRECT_REPOSITORY").unwrap()));
+        let response = public(socket, caller.clone(), wire::Input::Register(repository.clone()));
+        assert_eq!(response, wire::Output::Registered(repository), "configured direct Register failed");
         let workspace = PathBuf::from(std::env::var("BELIEF_DIRECT_WORKSPACE").unwrap());
         let response = public(socket, caller.clone(), furnish_request(&workspace, wire::Harness::Codex, &[(wire::Kind::Spirit, "core")]));
         let wire::Output::Furnished(furnished) = response else { panic!("configured direct Furnish failed: {response:?}") };
@@ -463,8 +463,9 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
     let second = directory.path().join("second");
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&second).unwrap();
-    let registered = public(&paths.public, own_caller(), wire::Input::Register(wire::Repository(wire::RepositoryPath(repository.to_string_lossy().into_owned()))));
-    assert!(matches!(registered, wire::Output::Registered(_)), "{registered:?}");
+    let source = wire::ModuleSource::Repository(wire::Path(repository.to_string_lossy().into_owned()));
+    let registered = public(&paths.public, own_caller(), wire::Input::Register(source.clone()));
+    assert_eq!(registered, wire::Output::Registered(source));
     let furnished = public(&paths.public, own_caller(), furnish_request(&first, wire::Harness::Codex, &[(wire::Kind::Spirit, "core")]));
     assert!(matches!(furnished, wire::Output::Furnished(_)), "{furnished:?}");
 

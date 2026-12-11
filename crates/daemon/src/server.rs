@@ -193,8 +193,8 @@ impl MessageAnswering for Belief {
             )));
         };
         let output = tokio::task::block_in_place(|| self.daemon.handle_as(call, owner));
-        if let wire::Output::Registered(state) = &output {
-            self.watch.watch(&state.repository);
+        if let wire::Output::Registered(wire::ModuleSource::Repository(path)) = &output {
+            self.watch.watch(&wire::Repository(path.clone()));
         }
         Ok(output)
     }
