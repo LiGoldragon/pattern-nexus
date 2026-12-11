@@ -16,7 +16,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "belief-nexus-core"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "emission-belief-nexus",
  "meta-signal-belief-nexus",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-daemon"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "belief-nexus-core",
  "belief-nexus-wire",
@@ -36,6 +36,7 @@ dependencies = [
  "kameo",
  "matrix-engine",
  "meta-signal-belief-nexus",
+ "nexus",
  "nexus-exchange",
  "nexus-querying",
  "nexus-serving",
@@ -50,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-translator"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "belief-nexus-wire",
  "datom-codec",
@@ -71,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-wire"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "datom-codec",
  "meta-signal-belief-nexus",
@@ -249,11 +250,10 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emission-belief-nexus"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "datom-codec",
  "meta-signal-belief-nexus",
- "nexus-exchange",
  "protos",
  "rkyv",
  "signal",
@@ -282,6 +282,20 @@ dependencies = [
 name = "ethos-zero"
 version = "22.0.0"
 source = "git+https://github.com/LiGoldragon/ethos-zero?rev=1976e45#1976e45fe1edfd5676cb33919dba1ec20c785a02"
+dependencies = [
+ "datom-codec",
+ "prettyplease",
+ "proc-macro2",
+ "protos",
+ "quote",
+ "rkyv",
+ "syn 3.0.5",
+]
+
+[[package]]
+name = "ethos-zero"
+version = "30.0.0"
+source = "git+https://github.com/LiGoldragon/ethos-zero?rev=b97d952#b97d9526909a1ecebf61339f5723eaca53de5dca"
 dependencies = [
  "datom-codec",
  "prettyplease",
@@ -530,8 +544,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-belief-nexus"
-version = "1.3.0"
-source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=a2f401221051f2223992cca5990f61cbf456f27b#a2f401221051f2223992cca5990f61cbf456f27b"
+version = "1.3.3"
+source = "git+https://github.com/LiGoldragon/meta-signal-belief-nexus?rev=1e685cb1238a6fe3769cf622b834fec9521d5913#1e685cb1238a6fe3769cf622b834fec9521d5913"
 dependencies = [
  "datom-codec",
  "protos",
@@ -574,9 +588,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus"
+version = "0.12.0"
+source = "git+https://github.com/LiGoldragon/nexus?rev=4a7eb8de534880629dc165a1a467f271009c79aa#4a7eb8de534880629dc165a1a467f271009c79aa"
+dependencies = [
+ "datom-codec",
+ "ethos-zero 30.0.0",
+ "futures-util",
+ "protos",
+ "rkyv",
+ "signal",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "nexus-exchange"
-version = "0.3.0"
-source = "git+https://github.com/LiGoldragon/nexus?rev=a4bc0113c10c34ec9d92cde2d650eca9324144db#a4bc0113c10c34ec9d92cde2d650eca9324144db"
+version = "0.6.0"
+source = "git+https://github.com/LiGoldragon/nexus?rev=4a7eb8de534880629dc165a1a467f271009c79aa#4a7eb8de534880629dc165a1a467f271009c79aa"
 dependencies = [
  "datom-codec",
  "protos",
@@ -587,8 +616,8 @@ dependencies = [
 
 [[package]]
 name = "nexus-querying"
-version = "0.3.0"
-source = "git+https://github.com/LiGoldragon/nexus?rev=a4bc0113c10c34ec9d92cde2d650eca9324144db#a4bc0113c10c34ec9d92cde2d650eca9324144db"
+version = "0.6.0"
+source = "git+https://github.com/LiGoldragon/nexus?rev=4a7eb8de534880629dc165a1a467f271009c79aa#4a7eb8de534880629dc165a1a467f271009c79aa"
 dependencies = [
  "nexus-exchange",
  "rkyv",
@@ -597,12 +626,13 @@ dependencies = [
 
 [[package]]
 name = "nexus-serving"
-version = "0.3.0"
-source = "git+https://github.com/LiGoldragon/nexus?rev=a4bc0113c10c34ec9d92cde2d650eca9324144db#a4bc0113c10c34ec9d92cde2d650eca9324144db"
+version = "0.7.0"
+source = "git+https://github.com/LiGoldragon/nexus?rev=4a7eb8de534880629dc165a1a467f271009c79aa#4a7eb8de534880629dc165a1a467f271009c79aa"
 dependencies = [
  "futures-channel",
  "futures-util",
  "mio",
+ "nexus",
  "nexus-exchange",
  "rkyv",
  "signal",
@@ -826,7 +856,7 @@ version = "11.2.0"
 source = "git+https://github.com/LiGoldragon/signal?rev=4f5cbb9#4f5cbb9322ecae7a8821439179e778d495d7804a"
 dependencies = [
  "datom-codec",
- "ethos-zero",
+ "ethos-zero 22.0.0",
  "futures-core",
  "protos",
  "rkyv",
@@ -835,10 +865,11 @@ dependencies = [
 
 [[package]]
 name = "signal-belief-nexus"
-version = "0.6.0"
-source = "git+https://github.com/LiGoldragon/signal-belief-nexus?rev=f313c09a105fa254a2f2faec1c1e0ce446d2353d#f313c09a105fa254a2f2faec1c1e0ce446d2353d"
+version = "0.7.0"
+source = "git+https://github.com/LiGoldragon/signal-belief-nexus?rev=e739b085ca050f5b6b6d9d9150240d7191dfa77e#e739b085ca050f5b6b6d9d9150240d7191dfa77e"
 dependencies = [
  "datom-codec",
+ "nexus",
  "protos",
  "rkyv",
  "signal",
@@ -1055,8 +1086,8 @@ dependencies = [
 
 [[package]]
 name = "translator-client"
-version = "0.3.0"
-source = "git+https://github.com/LiGoldragon/translator?rev=2739d586e1455a001661fc85a8a61b6219aa99df#2739d586e1455a001661fc85a8a61b6219aa99df"
+version = "0.4.0"
+source = "git+https://github.com/LiGoldragon/translator?rev=f6344342e908ecf305f15913efa7ea8f0dba306a#f6344342e908ecf305f15913efa7ea8f0dba306a"
 dependencies = [
  "datom-codec",
  "nexus-exchange",
@@ -1068,8 +1099,8 @@ dependencies = [
 
 [[package]]
 name = "translator-serving"
-version = "0.3.0"
-source = "git+https://github.com/LiGoldragon/translator?rev=2739d586e1455a001661fc85a8a61b6219aa99df#2739d586e1455a001661fc85a8a61b6219aa99df"
+version = "0.5.0"
+source = "git+https://github.com/LiGoldragon/translator?rev=f6344342e908ecf305f15913efa7ea8f0dba306a#f6344342e908ecf305f15913efa7ea8f0dba306a"
 dependencies = [
  "datom-codec",
  "nexus-exchange",

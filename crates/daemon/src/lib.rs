@@ -249,10 +249,16 @@ impl RefusalClassifying for wire::Refusal {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum WatchEvidence {
+    Source(wire::SourceFailure),
+    Unobserved(nexus::Unobserved),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchFailure {
     repository: wire::Repository,
     source_revision_option: Option<wire::SourceRevision>,
-    source_failure: wire::SourceFailure,
+    evidence: WatchEvidence,
 }
 
 /// A watch that could not observe a repository.
@@ -266,11 +272,11 @@ impl WatchFailing for WatchFailure {
         WatchFailure {
             repository: repository.clone(),
             source_revision_option: revision,
-            source_failure: wire::SourceFailure {
+            evidence: WatchEvidence::Source(wire::SourceFailure {
                 repository,
                 source_operation: wire::SourceOperation::Watching,
                 source_evidence: wire::SourceEvidence::MainUnavailable,
-            },
+            }),
         }
     }
 }
@@ -278,26 +284,29 @@ impl WatchFailing for WatchFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carried::{Diagnosed as _, Unanswered};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct FakeEffects {
         replies: VecDeque<emission::Outcome>,
-        lane_failure: Option<nexus_exchange::LaneFailure>,
+        unobserved: Option<nexus::Unobserved>,
+        answer_revision: Option<meta::ConfigurationRevision>,
         calls: Vec<emission::Emission>,
         publish_from_query: bool,
         cleanup_failures: usize,
     }
 
     impl EmissionPort for FakeEffects {
-        fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer {
+        fn emit(
+            &mut self,
+            attempt: emission::EmissionAttempt,
+        ) -> Result<emission::EmissionAttemptOutcome, nexus::Unobserved> {
             let revision = attempt.configuration_revision;
             let query = attempt.emission;
             self.calls.push(query.clone());
-            if let Some(error) = self.lane_failure.take() {
-                return emission::EmissionAnswer::LaneFailed(error);
+            if let Some(unobserved) = self.unobserved.take() {
+                return Err(unobserved);
             }
             let response = if let Some(reply) = self.replies.pop_front() {
                 reply
@@ -318,7 +327,10 @@ mod tests {
                     _ => panic!("missing effect reply"),
                 }
             };
-            emission::EmissionAnswer::Attempted(emission::EmissionAttemptOutcome { configuration_revision: revision, outcome: response })
+            Ok(emission::EmissionAttemptOutcome {
+                configuration_revision: self.answer_revision.take().unwrap_or(revision),
+                outcome: response,
+            })
         }
     }
 
@@ -813,12 +825,15 @@ mod tests {
         }));
 
         // Another repository's refusal is not this request's; another
-        // emission's outcome is this emission unanswered, its own refusal.
-        let unanswered = wire::SourceEvidence::Translator(carried::Unanswered::OtherOutcome.diagnostic());
-        for (reply, bound_evidence) in [
-            (wrong_repository, None),
-            (wrong_variant, Some(unanswered)),
-            (matching, Some(wire::SourceEvidence::MainUnavailable)),
+        // emission's outcome leaves this emission unanswered.
+        for (reply, expected) in [
+            (wrong_repository, wire::Output::Refused(wire::Refusal::NotReady)),
+            (wrong_variant, wire::Output::Unobserved(nexus::Unobserved::Unanswered)),
+            (matching, wire::Output::Refused(wire::Refusal::Source(wire::SourceFailure {
+                repository: repository(),
+                source_operation: wire::SourceOperation::Snapshotting,
+                source_evidence: wire::SourceEvidence::MainUnavailable,
+            }))),
         ] {
             let initial = ready_memory();
             let expected_resolution = wire::Resolution { found: wire::Found(Vec::new()), missing: wire::Missing(vec![module()]) };
@@ -830,24 +845,46 @@ mod tests {
 
             let response = daemon.handle(PublicCall { caller: caller(), query: wire::Input::Register(repository()) });
 
-            if let Some(evidence) = bound_evidence {
-                assert!(matches!(
-                    response,
-                    wire::Output::Refused(wire::Refusal::Source(wire::SourceFailure {
-                        repository: failed_repository,
-                        source_operation: wire::SourceOperation::Snapshotting,
-                        source_evidence,
-                    })) if failed_repository == repository() && source_evidence == evidence
-                ));
-            } else {
-                assert!(matches!(response, wire::Output::Refused(wire::Refusal::NotReady)));
-            }
+            assert_eq!(response, expected);
             assert_eq!(daemon.memory, initial);
             assert_eq!(daemon.store.image, Some(initial));
             assert_eq!(daemon.store.stores, 0);
             assert_eq!(daemon.core.resolve(&[module()]).unwrap(), expected_resolution);
             assert!(daemon.core.retry_workspaces().is_empty());
         }
+    }
+
+    #[test]
+    fn an_outcome_at_another_configuration_revision_is_unanswered() {
+        let initial = ready_memory();
+        let outcome = emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(
+            snapshot("one", "one"),
+        ));
+        let mut daemon = Daemon::start(
+            bootstrap(),
+            FakeEffects {
+                replies: [outcome].into(),
+                answer_revision: Some(meta::ConfigurationRevision(
+                    initial.configuration.configuration_revision.0 + 1,
+                )),
+                ..Default::default()
+            },
+            FakeMemory {
+                image: Some(initial.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            daemon.handle(PublicCall {
+                caller: caller(),
+                query: wire::Input::Register(repository()),
+            }),
+            wire::Output::Unobserved(nexus::Unobserved::Unanswered),
+        );
+        assert_eq!(daemon.memory, initial);
+        assert_eq!(daemon.store.stores, 0);
     }
 
     #[test]
@@ -1590,6 +1627,45 @@ mod tests {
     }
 
     #[test]
+    fn watch_keeps_an_unobserved_emission_as_transport_evidence() {
+        let effects = FakeEffects {
+            replies: [
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut daemon = Daemon::start(
+            bootstrap(),
+            effects,
+            FakeMemory {
+                image: Some(ready_memory()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        register(&mut daemon);
+        let before = daemon.memory.clone();
+        daemon.effects.unobserved = Some(nexus::Unobserved::Rejected(
+            nexus::Rejection::Undecodable,
+        ));
+
+        assert!(daemon.observe_repositories().is_empty());
+        assert_eq!(daemon.memory, before);
+        assert_eq!(
+            daemon.watch_failures,
+            vec![WatchFailure {
+                repository: repository(),
+                source_revision_option: Some(wire::SourceRevision("one".into())),
+                evidence: WatchEvidence::Unobserved(nexus::Unobserved::Rejected(
+                    nexus::Rejection::Undecodable,
+                )),
+            }]
+        );
+    }
+
+    #[test]
     fn watch_refusals_are_bound_to_the_requested_repository() {
         let effects = FakeEffects {
             replies: [
@@ -1622,15 +1698,11 @@ mod tests {
         let resolution = daemon.core.resolve(&[module()]).unwrap();
         let unchanged_other = || emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(other_snapshot("other-one", "other")));
         // Another repository's refusal leaves this one unavailable; another
-        // emission's outcome is this emission unanswered, its own refusal.
+        // emission's outcome leaves this emission unanswered.
         let unanswered = WatchFailure {
             repository: repository(),
             source_revision_option: Some(wire::SourceRevision("one".into())),
-            source_failure: wire::SourceFailure {
-                repository: repository(),
-                source_operation: wire::SourceOperation::Watching,
-                source_evidence: wire::SourceEvidence::Translator(carried::Unanswered::OtherOutcome.diagnostic()),
-            },
+            evidence: WatchEvidence::Unobserved(nexus::Unobserved::Unanswered),
         };
         let malformed = [
             (
@@ -1674,11 +1746,11 @@ mod tests {
         assert_eq!(daemon.watch_failures, vec![WatchFailure {
             repository: repository(),
             source_revision_option: Some(wire::SourceRevision("one".into())),
-            source_failure: wire::SourceFailure {
+            evidence: WatchEvidence::Source(wire::SourceFailure {
                 repository: repository(),
                 source_operation: wire::SourceOperation::Watching,
                 source_evidence: wire::SourceEvidence::MainUnavailable,
-            },
+            }),
         }]);
         assert_eq!(daemon.memory, before);
         assert_eq!(daemon.store.stores, stores);
@@ -1841,6 +1913,11 @@ mod tests {
         daemon.memory.cleanup_maintenance.push(maintenance.clone());
         let subscription = daemon.subscribe(first_owner).unwrap();
 
+        daemon.effects.unobserved = Some(nexus::Unobserved::Unanswered);
+        daemon.run_cleanup(maintenance.clone());
+        assert!(daemon.drain(subscription.id).unwrap().is_empty());
+        assert!(daemon.memory.cleanup_maintenance.contains(&maintenance));
+
         daemon.effects.replies.push_back(emission::Outcome::Cleaning(emission::Cleaning::Refused(wire::FileFailure {
             workspace: workspace_named("second"),
             file_operation: wire::FileOperation::Cleaning,
@@ -1881,7 +1958,7 @@ mod tests {
             emission::Emission::Clean(request) => Some(request),
             _ => None,
         }).collect();
-        assert_eq!(clean_requests.len(), 3);
+        assert_eq!(clean_requests.len(), 4);
         assert!(clean_requests.iter().all(|request| request.workspace == workspace_named("first")));
     }
 
@@ -1944,31 +2021,83 @@ mod tests {
     }
 
     #[test]
-    fn unanswered_publication_preserves_translator_evidence_for_furnish_and_recovery() {
-        let effects = FakeEffects {
-            replies: [
-                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
-                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
-            ].into(),
-            ..Default::default()
-        };
-        let memory = FakeMemory { image: Some(ready_memory()), ..Default::default() };
-        let mut daemon = Daemon::start(bootstrap(), effects, memory).unwrap();
-        register(&mut daemon);
+    fn public_answers_each_unobserved_transport_outcome_whole() {
+        for unobserved in [
+            nexus::Unobserved::Unsubmitted,
+            nexus::Unobserved::Rejected(nexus::Rejection::Unadmitted),
+            nexus::Unobserved::Rejected(nexus::Rejection::Undecodable),
+            nexus::Unobserved::Unanswered,
+        ] {
+            let initial = ready_memory();
+            let mut daemon = Daemon::start(
+                bootstrap(),
+                FakeEffects {
+                    unobserved: Some(unobserved.clone()),
+                    ..Default::default()
+                },
+                FakeMemory {
+                    image: Some(initial.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
-        let failure = nexus_exchange::LaneFailure::Declined(nexus_exchange::LaneFault("test lane declined".into()));
-        let expected = |file_operation| wire::Output::Refused(wire::Refusal::File(wire::FileFailure {
-            workspace: workspace(),
-            file_operation,
-            file_evidence: wire::FileEvidence::Translator(Unanswered::LaneFailed(failure.clone()).diagnostic()),
-        }));
-        daemon.effects.lane_failure = Some(failure.clone());
-        assert_eq!(
-            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Furnish(furnish_request()) }),
-            expected(wire::FileOperation::Staging),
-        );
-        daemon.effects.lane_failure = Some(failure.clone());
-        assert_eq!(daemon.recover_pending(), vec![expected(wire::FileOperation::Inspecting)]);
+            assert_eq!(
+                daemon.handle(PublicCall {
+                    caller: caller(),
+                    query: wire::Input::Register(repository()),
+                }),
+                wire::Output::Unobserved(unobserved),
+            );
+            assert_eq!(daemon.memory, initial);
+            assert_eq!(daemon.store.stores, 0);
+        }
+    }
+
+    #[test]
+    fn furnish_and_pending_recovery_preserve_unobserved_transport_outcomes() {
+        for unobserved in [
+            nexus::Unobserved::Unsubmitted,
+            nexus::Unobserved::Rejected(nexus::Rejection::Unadmitted),
+            nexus::Unobserved::Rejected(nexus::Rejection::Undecodable),
+            nexus::Unobserved::Unanswered,
+        ] {
+            let effects = FakeEffects {
+                replies: [
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                    emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let mut daemon = Daemon::start(
+                bootstrap(),
+                effects,
+                FakeMemory {
+                    image: Some(ready_memory()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            register(&mut daemon);
+
+            daemon.effects.unobserved = Some(unobserved.clone());
+            assert_eq!(
+                daemon.handle(PublicCall {
+                    caller: caller(),
+                    query: wire::Input::Furnish(furnish_request()),
+                }),
+                wire::Output::Unobserved(unobserved.clone()),
+            );
+            assert!(daemon.memory.workspaces[0].publication_option.is_some());
+
+            daemon.effects.unobserved = Some(unobserved.clone());
+            assert_eq!(
+                daemon.recover_pending(),
+                vec![wire::Output::Unobserved(unobserved)],
+            );
+            assert!(daemon.memory.workspaces[0].publication_option.is_some());
+        }
     }
 
     #[test]
@@ -2030,16 +2159,22 @@ mod tests {
         daemon.effects.replies.push_back(wrong_workspace_refusal());
         assert!(matches!(daemon.publish(pending.clone()), wire::Output::Refused(wire::Refusal::NotReady)));
         assert_unchanged!();
-        // Another emission's outcome is this publication unanswered: its own refusal.
-        for bound in [wrong_variant_refusal(), matching_refusal()] {
-            daemon.effects.replies.push_back(bound);
-            assert!(matches!(
-                daemon.publish(pending.clone()),
-                wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace: failed_workspace, .. }))
-                    if failed_workspace == workspace()
-            ));
-            assert_unchanged!();
-        }
+        daemon.effects.replies.push_back(wrong_variant_refusal());
+        assert_eq!(
+            daemon.publish(pending.clone()),
+            wire::Output::Unobserved(nexus::Unobserved::Unanswered),
+        );
+        assert_unchanged!();
+        daemon.effects.replies.push_back(matching_refusal());
+        assert!(matches!(
+            daemon.publish(pending.clone()),
+            wire::Output::Refused(wire::Refusal::File(wire::FileFailure {
+                workspace: failed_workspace,
+                file_operation: wire::FileOperation::Replacing,
+                file_evidence: wire::FileEvidence::PermissionDenied,
+            })) if failed_workspace == workspace()
+        ));
+        assert_unchanged!();
 
         // The inspection recovery makes is answered the same way.
         let inspection_refused = |workspace| emission::Outcome::Inspecting(emission::Inspecting::Refused(emission::PublicationRefusal {
@@ -2050,15 +2185,24 @@ mod tests {
         daemon.effects.replies.push_back(inspection_refused(workspace_named("other")));
         assert!(matches!(daemon.recover_one(&workspace()), Some(wire::Output::Refused(wire::Refusal::NotReady))));
         assert_unchanged!();
-        for bound in [wrong_variant_refusal(), matching_refusal(), inspection_refused(workspace())] {
+        for bound in [wrong_variant_refusal(), matching_refusal()] {
             daemon.effects.replies.push_back(bound);
-            assert!(matches!(
+            assert_eq!(
                 daemon.recover_one(&workspace()),
-                Some(wire::Output::Refused(wire::Refusal::File(wire::FileFailure { workspace: failed_workspace, .. })))
-                    if failed_workspace == workspace()
-            ));
+                Some(wire::Output::Unobserved(nexus::Unobserved::Unanswered)),
+            );
             assert_unchanged!();
         }
+        daemon.effects.replies.push_back(inspection_refused(workspace()));
+        assert!(matches!(
+            daemon.recover_one(&workspace()),
+            Some(wire::Output::Refused(wire::Refusal::File(wire::FileFailure {
+                workspace: failed_workspace,
+                file_operation: wire::FileOperation::Inspecting,
+                file_evidence: wire::FileEvidence::PermissionDenied,
+            }))) if failed_workspace == workspace()
+        ));
+        assert_unchanged!();
     }
 
     #[test]
@@ -2565,7 +2709,7 @@ impl<E: EmissionPort> FileStarting for Daemon<E, BeliefMatrix> {
 /// The lane to the paired translator: one attempt sent, and what the lane
 /// answers, the attempt's outcome or the lane's own failure.
 pub trait EmissionPort {
-    fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer;
+    fn emit(&mut self, attempt: emission::EmissionAttempt) -> Result<emission::EmissionAttemptOutcome, nexus::Unobserved>;
 }
 
 impl Default for Configuration {
@@ -3088,8 +3232,18 @@ impl<E: EmissionPort, M: MemoryStore> RepositoryObserving for Daemon<E, M> {
             })
             .collect();
         for (repository, old_revision) in repositories {
-            match self.emit_effect(repository.clone())
-            {
+            let snapshotting = match self.emit_effect(repository.clone()) {
+                Ok(snapshotting) => snapshotting,
+                Err(unobserved) => {
+                    self.watch_failures.push(WatchFailure {
+                        repository,
+                        source_revision_option: Some(old_revision),
+                        evidence: WatchEvidence::Unobserved(unobserved),
+                    });
+                    continue;
+                }
+            };
+            match snapshotting {
                 emission::Snapshotting::Snapshotted(snapshot)
                     if snapshot.repository != repository => self
                         .watch_failures
@@ -3104,7 +3258,7 @@ impl<E: EmissionPort, M: MemoryStore> RepositoryObserving for Daemon<E, M> {
                     self.watch_failures.push(WatchFailure {
                         repository,
                         source_revision_option: Some(old_revision),
-                        source_failure: failure,
+                        evidence: WatchEvidence::Source(failure),
                     });
                 }
                 _ => self.watch_failures.push(WatchFailure::unavailable(
@@ -3294,8 +3448,11 @@ impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
         {
             return wire::Output::Refused(wire::Refusal::NotAuthorized(caller));
         }
-        let first = match self.emit_effect(repository.clone())
-        {
+        let snapshotting = match self.emit_effect(repository.clone()) {
+            Ok(snapshotting) => snapshotting,
+            Err(unobserved) => return wire::Output::Unobserved(unobserved),
+        };
+        let first = match snapshotting {
             emission::Snapshotting::Snapshotted(snapshot) if snapshot.repository == repository => snapshot,
             emission::Snapshotting::Refused(refusal) if refusal.repository == repository => {
                 return wire::Output::Refused(wire::Refusal::Source(refusal.source_failure(
@@ -3310,7 +3467,7 @@ impl<E: EmissionPort, M: MemoryStore> SourceRegistering for Daemon<E, M> {
         };
         self.refurnish_changed_workspaces(change);
         // Immediate next observation closes the register/watch handoff window.
-        if let emission::Snapshotting::Snapshotted(next) = self.emit_effect(repository.clone())
+        if let Ok(emission::Snapshotting::Snapshotted(next)) = self.emit_effect(repository.clone())
         {
             if next.repository == repository && next.source_revision != first.source_revision {
                 self.apply_snapshot(next);
@@ -3524,7 +3681,11 @@ impl<E: EmissionPort, M: MemoryStore> PublicationRunning for Daemon<E, M> {
 
     fn publish(&mut self, publication: emission::Publication) -> wire::Output {
         let requested_workspace = publication.workspace.clone();
-        match self.emit_effect(publication) {
+        let publishing = match self.emit_effect(publication) {
+            Ok(publishing) => publishing,
+            Err(unobserved) => return wire::Output::Unobserved(unobserved),
+        };
+        match publishing {
             emission::Publishing::Published(state) if state.workspace == requested_workspace => {
                 let furnished = match self.core.complete_publication(&state) {
                     Ok(furnished) => furnished,
@@ -3605,14 +3766,17 @@ impl<E: EmissionPort, M: MemoryStore> PublicationRunning for Daemon<E, M> {
 
     fn recover_one(&mut self, workspace: &wire::Workspace) -> Option<wire::Output> {
         let stored = self.workspace(workspace)?.clone();
-        let response = self.emit_effect(emission::InspectionRequest {
+        let response = match self.emit_effect(emission::InspectionRequest {
             workspace: workspace.clone(),
             publication_identity: emission::PublicationIdentity {
                 generation_id: stored.publication_option.as_ref()?.generation_id.clone(),
                 publication_revision: stored.publication_option.as_ref()?.intended_publication.0,
             },
             layout: stored.layout.clone(),
-        });
+        }) {
+            Ok(inspecting) => inspecting,
+            Err(unobserved) => return Some(wire::Output::Unobserved(unobserved)),
+        };
         match response {
             emission::Inspecting::Inspected(inspection) if inspection.workspace == *workspace => {
                 match self.core.recover_publication(&inspection) {
@@ -3804,7 +3968,7 @@ impl<E: EmissionPort, M: MemoryStore> GenerationCleaning for Daemon<E, M> {
             layout: stored.layout,
         };
         match self.emit_effect(request) {
-            emission::Cleaning::Cleaned(state)
+            Ok(emission::Cleaning::Cleaned(state))
                 if state.workspace == maintenance.workspace
                     && state.publication_identity.generation_id == maintenance.generation_id
                     && state.publication_identity.publication_revision == maintenance.publication_revision =>
@@ -3823,7 +3987,7 @@ impl<E: EmissionPort, M: MemoryStore> GenerationCleaning for Daemon<E, M> {
                     self.memory = previous;
                 }
             }
-            emission::Cleaning::Refused(file_failure)
+            Ok(emission::Cleaning::Refused(file_failure))
                 if file_failure.workspace == maintenance.workspace
                     && file_failure.file_operation == wire::FileOperation::Cleaning =>
             {

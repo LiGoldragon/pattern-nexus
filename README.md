@@ -62,8 +62,9 @@ paired with its own outcome, what was done or the emission's own refusal.
 Ethos Zero generates `Emission`, `Outcome` and `Emittable` from it; the
 translator does each emission in its own `Emittable` (`FileEmission`), and the
 Nexus carries each one over the emission lane (`crates/daemon/src/carried.rs`),
-answering an emission its translator did not answer with that emission's
-refusal.
+keeping an observed outcome separate from a failed exchange. An ordinary
+caller whose requested operation went unobserved receives `Unobserved`,
+not a filesystem or repository refusal.
 
 ## Nix and proof
 

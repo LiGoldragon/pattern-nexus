@@ -1,39 +1,36 @@
-//! What the translator does in the world when the Nexus asks: one emission
-//! attempt, done under the translator settings the attempt carries.
+//! Restoring and doing one emission attempt under the translator settings its
+//! wire value carries.
 
 use crate::configuration::{Following as _, SettingsReading as _, TranslatorConfiguration};
 use crate::generated::ConfigurationFault;
 use emission_belief_nexus as emission;
 use emission_belief_nexus::{Executing as _, FileEmission};
-use nexus_exchange::{LaneFailure, LaneFault};
+use signal::{Restorable as _, Signal};
+use translator_serving::{EmissionRestoring, TranslatorError};
 
-/// One emission attempt, answered.
-pub trait Attempting {
-    /// Does the attempt under the settings it carries and answers its
-    /// outcome at the attempt's revision; an attempt whose settings are not
-    /// coherent is declined before anything is done.
-    fn attempted(self) -> emission::EmissionAnswer;
+/// An emission attempt whose wire snapshot was coherent and whose configured
+/// executor was constructed before the attempt can be done.
+pub struct RestoredEmissionAttempt {
+    configuration_revision: meta_signal_belief_nexus::ConfigurationRevision,
+    emission: emission::Emission,
+    executor: FileEmission,
 }
 
-impl Attempting for emission::EmissionAttempt {
-    fn attempted(self) -> emission::EmissionAnswer {
-        match self.outcome() {
-            Ok(outcome) => emission::EmissionAnswer::Attempted(outcome),
-            Err(fault) => {
-                emission::EmissionAnswer::LaneFailed(LaneFailure::Declined(LaneFault(fault.0)))
-            }
-        }
+impl EmissionRestoring for RestoredEmissionAttempt {
+    fn restored(payload: Vec<u8>) -> Result<Self, TranslatorError> {
+        let attempt = Signal::<emission::EmissionAttempt>::from(payload)
+            .restore()
+            .map_err(TranslatorError::Unarchivable)?;
+        Self::try_from(attempt).map_err(|fault| TranslatorError::Signal(fault.0))
     }
 }
 
-trait Executing {
-    fn outcome(self) -> Result<emission::EmissionAttemptOutcome, ConfigurationFault>;
-}
+impl TryFrom<emission::EmissionAttempt> for RestoredEmissionAttempt {
+    type Error = ConfigurationFault;
 
-impl Executing for emission::EmissionAttempt {
-    fn outcome(self) -> Result<emission::EmissionAttemptOutcome, ConfigurationFault> {
-        let configuration = TranslatorConfiguration::try_from(&self.translator_configuration)?;
-        if configuration.revision() != Some(&self.configuration_revision) {
+    fn try_from(attempt: emission::EmissionAttempt) -> Result<Self, Self::Error> {
+        let configuration = TranslatorConfiguration::try_from(&attempt.translator_configuration)?;
+        if configuration.revision() != Some(&attempt.configuration_revision) {
             return Err(ConfigurationFault(
                 "emission attempt revision does not match its snapshot".into(),
             ));
@@ -43,10 +40,26 @@ impl Executing for emission::EmissionAttempt {
         })?;
         let executor =
             FileEmission::try_from(std::path::PathBuf::from(git)).map_err(ConfigurationFault)?;
-        Ok(emission::EmissionAttemptOutcome {
-            configuration_revision: self.configuration_revision,
-            outcome: executor.execute(self.emission),
+        Ok(Self {
+            configuration_revision: attempt.configuration_revision,
+            emission: attempt.emission,
+            executor,
         })
+    }
+}
+
+/// One validated emission attempt, answered.
+pub trait Attempting {
+    /// Does the attempt and answers its outcome at the attempt's revision.
+    fn attempted(self) -> emission::EmissionAttemptOutcome;
+}
+
+impl Attempting for RestoredEmissionAttempt {
+    fn attempted(self) -> emission::EmissionAttemptOutcome {
+        emission::EmissionAttemptOutcome {
+            configuration_revision: self.configuration_revision,
+            outcome: self.executor.execute(self.emission),
+        }
     }
 }
 
@@ -55,7 +68,15 @@ mod tests {
     use super::*;
     use crate::configuration::snapshot_for_test;
     use meta_signal_belief_nexus as meta;
+    use signal::{ByteViewable as _, Signalizable as _};
     use signal_belief_nexus as public;
+
+    fn restored(
+        attempt: &emission::EmissionAttempt,
+    ) -> Result<RestoredEmissionAttempt, TranslatorError> {
+        let signal = attempt.signalize().unwrap();
+        RestoredEmissionAttempt::restored(signal.bytes().to_vec())
+    }
 
     fn missing_repository() -> emission::Emission {
         emission::Emission::Snapshot(public::Repository(public::RepositoryPath(
@@ -70,10 +91,11 @@ mod tests {
             translator_configuration: snapshot_for_test(7),
             emission: missing_repository(),
         };
-        let emission::EmissionAnswer::Attempted(outcome) = attempt.attempted() else {
-            panic!("a coherent attempt is attempted");
-        };
-        assert_eq!(outcome.configuration_revision, meta::ConfigurationRevision(7));
+        let outcome = restored(&attempt).unwrap().attempted();
+        assert_eq!(
+            outcome.configuration_revision,
+            meta::ConfigurationRevision(7)
+        );
         assert!(matches!(
             outcome.outcome,
             emission::Outcome::Snapshotting(emission::Snapshotting::Refused(_))
@@ -81,15 +103,12 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_whose_settings_are_not_its_revision_is_declined() {
+    fn an_attempt_whose_settings_are_not_its_revision_is_not_restored_or_executed() {
         let attempt = emission::EmissionAttempt {
             configuration_revision: meta::ConfigurationRevision(8),
             translator_configuration: snapshot_for_test(7),
             emission: missing_repository(),
         };
-        assert!(matches!(
-            attempt.attempted(),
-            emission::EmissionAnswer::LaneFailed(LaneFailure::Declined(_))
-        ));
+        assert!(restored(&attempt).is_err());
     }
 }

@@ -33,9 +33,8 @@ pub type SocketPaths = nexus_serving::SocketPaths<BeliefNexus>;
 /// One public connection, served with the Dispatcher's bodies.
 pub type PublicConnection = nexus_serving::PublicConnection<Dispatcher>;
 
-/// The emission lane to the paired translator. A failed lane is answered as
-/// the lane's failure, which the Nexus answers as the effect's own refusal,
-/// as it answers any effect it could not see done ([`crate::carried`]).
+/// The emission lane to the paired translator. A failed exchange is unobserved,
+/// not a refusal by the requested filesystem or Git operation.
 pub struct SocketEmission {
     lane: EmissionLane,
     admission: ValidAdmission,
@@ -57,8 +56,8 @@ impl EmissionOpening for SocketEmission {
 }
 
 impl EmissionPort for SocketEmission {
-    fn emit(&mut self, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer {
-        self.lane.emit::<_, emission::EmissionAnswer>(
+    fn emit(&mut self, attempt: emission::EmissionAttempt) -> Result<emission::EmissionAttemptOutcome, nexus::Unobserved> {
+        self.lane.emit(
             &attempt,
             self.admission.deadline,
             self.admission.frame_capacity,
@@ -96,8 +95,8 @@ impl PeerAdmitting for Admitting {
         PublicAuthority::Translator
     }
 
-    fn peer(&self, _caller: &translator::Caller) -> Option<PublicAuthority> {
-        Some(PublicAuthority::Direct)
+    fn peer(&self, _caller: &translator::Caller) -> PublicAuthority {
+        PublicAuthority::Direct
     }
 }
 

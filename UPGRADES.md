@@ -1,5 +1,24 @@
 # Upgrades
 
+## 1.4.3 to 1.4.4 — unobserved emissions and peer authority
+
+The Belief pair uses Nexus 0.12.0 and the corresponding translator-serving
+0.5.0 on Signal 11. An emission that reached the translator and returned
+its own outcome is distinct from one the Nexus never submitted, one the
+translator rejected, or one whose answer was not received. Public Register
+and Furnish can now return that distinction as `Unobserved`; an observed
+filesystem refusal still carries its file operation and evidence.
+
+Subscribers no longer receive a file-failure event when a background
+refurnish, recovery or cleanup goes unobserved. No file failure was
+observed. The pending publication or cleanup stays recorded for retry.
+
+The emission lane's answer changes, so upgrade both ends of the pair and
+the ordinary Signal clients together. This release uses signal-belief-nexus
+0.7.0 and meta-signal-belief-nexus 1.3.3. Public authority is still checked for
+each caller; accepting its connection does not authorize its operations.
+The Matrix format is unchanged.
+
 ## 1.4.2 to 1.4.3 — every function a trait method
 
 Every function in the five crates is now a method of a trait implemented on a type that holds data, and `fn main` is the only free one (guuc 112). Each inherent impl became one trait per concern, each named for what its type can do. On `Daemon` these are starting, answering, subscribing, observing, recovering and owner granting, with the rest private. Free functions moved to the type they act on, with a local trait where that type is foreign. A constructor of one value became `From` or `TryFrom` (`FileEmission`, `RepositoryIndex`, `GitDirectory`, `MemoryImage`, `TranslatorConfiguration`), and one of none became `Default` (`BeliefCore`, `Configuration`). Facts that were written twice are now written once. A setting's name, address and keeper, the unkeyed addresses and the eight settings the translator needs live in the wire crate (`Setting`, `Addressing`, `TranslatorLacking`), and the publication manifest lives in the emission crate (`Manifesting`). Flow's two trait laws join `checks.default` as `no-free-functions` and `no-inherent-methods` (`checks/*.sh`), over every `crates/*/src`. Behaviour, the wire and the Matrix format are unchanged. The Rust API changed: a caller imports the trait of a method it calls.

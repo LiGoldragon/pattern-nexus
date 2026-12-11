@@ -13,17 +13,18 @@ edition = "2021"
 rust-version = "1.89"
 
 [workspace.dependencies]
-signal-belief-nexus = { git = "https://github.com/LiGoldragon/signal-belief-nexus", rev = "f313c09a105fa254a2f2faec1c1e0ce446d2353d", default-features = false }
-meta-signal-belief-nexus = { git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "a2f401221051f2223992cca5990f61cbf456f27b", default-features = false }
+signal-belief-nexus = { git = "https://github.com/LiGoldragon/signal-belief-nexus", rev = "e739b085ca050f5b6b6d9d9150240d7191dfa77e", default-features = false }
+meta-signal-belief-nexus = { git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "1e685cb1238a6fe3769cf622b834fec9521d5913", default-features = false }
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "4f5cbb9", default-features = false }
-nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "a4bc0113c10c34ec9d92cde2d650eca9324144db", default-features = false }
-nexus-querying = { git = "https://github.com/LiGoldragon/nexus", rev = "a4bc0113c10c34ec9d92cde2d650eca9324144db", default-features = false }
-nexus-serving = { git = "https://github.com/LiGoldragon/nexus", rev = "a4bc0113c10c34ec9d92cde2d650eca9324144db", default-features = false }
+nexus = { git = "https://github.com/LiGoldragon/nexus", rev = "4a7eb8de534880629dc165a1a467f271009c79aa", default-features = false }
+nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "4a7eb8de534880629dc165a1a467f271009c79aa", default-features = false }
+nexus-querying = { git = "https://github.com/LiGoldragon/nexus", rev = "4a7eb8de534880629dc165a1a467f271009c79aa", default-features = false }
+nexus-serving = { git = "https://github.com/LiGoldragon/nexus", rev = "4a7eb8de534880629dc165a1a467f271009c79aa", default-features = false }
 matrix-engine = { git = "https://github.com/LiGoldragon/matrix-engine", rev = "5cae50a1ac58df32f19d6a9c846735ddef72321a" }
 kameo = "0.22"
 tokio = { version = "1.53", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 shared-translator = { package = "translator", git = "https://github.com/LiGoldragon/translator", rev = "29601a3", default-features = false, features = ["unix"] }
 translator = { git = "https://github.com/LiGoldragon/translator", rev = "29601a3", default-features = false, features = ["unix"] }
-translator-client = { git = "https://github.com/LiGoldragon/translator", rev = "2739d586e1455a001661fc85a8a61b6219aa99df", default-features = false }
-translator-serving = { git = "https://github.com/LiGoldragon/translator", rev = "2739d586e1455a001661fc85a8a61b6219aa99df", default-features = false }
+translator-client = { git = "https://github.com/LiGoldragon/translator", rev = "f6344342e908ecf305f15913efa7ea8f0dba306a", default-features = false }
+translator-serving = { git = "https://github.com/LiGoldragon/translator", rev = "f6344342e908ecf305f15913efa7ea8f0dba306a", default-features = false }

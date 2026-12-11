@@ -112,12 +112,10 @@ fn serve_emissions(socket: &Path) {
             let attempt = Signal::<emission_belief_nexus::EmissionAttempt>::from(request.payload)
                 .restore()
                 .unwrap();
-            let outcome = emission_belief_nexus::EmissionAnswer::Attempted(
-                emission_belief_nexus::EmissionAttemptOutcome {
-                    configuration_revision: attempt.configuration_revision,
-                    outcome: executor.execute(attempt.emission),
-                },
-            );
+            let outcome = emission_belief_nexus::EmissionAttemptOutcome {
+                configuration_revision: attempt.configuration_revision,
+                outcome: executor.execute(attempt.emission),
+            };
             stream
                 .write_lane_frame(
                     &Frame {

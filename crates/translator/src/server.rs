@@ -31,7 +31,7 @@ use translator_serving::{
 };
 
 use crate::configuration::{Following as _, SettingsReading as _, TranslatorConfiguration};
-use crate::emission::Attempting;
+use crate::emission::{Attempting, RestoredEmissionAttempt};
 
 /// The translator of one place: its settings as the Nexus answers them, and
 /// whether its deployment has been applied.
@@ -338,11 +338,16 @@ impl MetaTranslating for BeliefTranslator {
 }
 
 impl EmissionAnswering for BeliefTranslator {
-    type Emission = emission::EmissionAttempt;
-    type Outcome = emission::EmissionAnswer;
+    type Emission = RestoredEmissionAttempt;
+    type Outcome = emission::EmissionAttemptOutcome;
 
-    /// The attempt carries the translator settings it is done under.
-    fn emitted(&self, _ready: &BeliefReady, attempt: emission::EmissionAttempt) -> emission::EmissionAnswer {
+    /// The restored attempt carries the validated translator settings it is
+    /// done under.
+    fn emitted(
+        &self,
+        _ready: &BeliefReady,
+        attempt: RestoredEmissionAttempt,
+    ) -> emission::EmissionAttemptOutcome {
         attempt.attempted()
     }
 }

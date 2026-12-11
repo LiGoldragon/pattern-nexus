@@ -23,13 +23,6 @@ pub struct EmissionAttemptOutcome {
     pub outcome: Outcome,
 }
 #[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
-pub enum EmissionAnswer {
-    Attempted(EmissionAttemptOutcome),
-    LaneFailed(nexus_exchange::LaneFailure),
-}
-#[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
 pub struct Content(pub alloc::string::String);
@@ -347,14 +340,6 @@ impl Emitted for InspectionRequest {
 impl Emitted for CleanupRequest {
     type Outcome = Cleaning;
 }
-/// An emission whose lane failed is answered by its own variant, apart from
-/// every outcome the translator observed doing the attempt.
-impl nexus_exchange::LaneFailing for EmissionAnswer {
-    fn lane_failed(lane_failure: nexus_exchange::LaneFailure) -> Self {
-        Self::LaneFailed(lane_failure)
-    }
-}
-
 mod file_failure;
 pub use file_failure::ReportingFileFailure;
 pub mod module_text;
