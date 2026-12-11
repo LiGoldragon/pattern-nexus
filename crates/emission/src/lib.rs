@@ -355,6 +355,8 @@ impl nexus_exchange::LaneFailing for EmissionAnswer {
     }
 }
 
+mod file_failure;
+pub use file_failure::ReportingFileFailure;
 pub mod module_text;
 use module_text::FrontMatter;
 use signal::{ByteViewable as _, Restorable as _, Signal, Signalizable as _};
@@ -1042,27 +1044,11 @@ impl PublicationPaths {
 }
 
 fn cleanup_failure(workspace: &signal_belief_nexus::Workspace, evidence: PublicationEvidence) -> signal_belief_nexus::FileFailure {
-    use signal_belief_nexus::{FileEvidence, FileOperation, RelativePath};
-    let file_evidence = match evidence {
-        PublicationEvidence::OutsideBoundary(value) => FileEvidence::OutsideBoundary(signal_belief_nexus::OutsideBoundary_Data {
-            first_relative_path: RelativePath(value.boundary_root.0.0),
-            second_relative_path: RelativePath(value.boundary_candidate.0.0),
-        }),
-        PublicationEvidence::DestinationUnavailable(value) => FileEvidence::MissingRequired(RelativePath(value.0)),
-        PublicationEvidence::PriorRevisionMismatch(value) => FileEvidence::Conflict(signal_belief_nexus::Conflict_Data {
-            first_publication_revision_option: value.expected_revision.0,
-            second_publication_revision_option: value.observed_revision.0,
-        }),
-        PublicationEvidence::OwnedPointerMismatch | PublicationEvidence::ManifestMismatch => FileEvidence::Conflict(signal_belief_nexus::Conflict_Data {
-            first_publication_revision_option: None, second_publication_revision_option: None,
-        }),
-        PublicationEvidence::SettingsConflict | PublicationEvidence::InvalidSettings => FileEvidence::Conflict(signal_belief_nexus::Conflict_Data {
-            first_publication_revision_option: None, second_publication_revision_option: None,
-        }),
-        PublicationEvidence::PermissionDenied => FileEvidence::PermissionDenied,
-        PublicationEvidence::Translator(value) => FileEvidence::Translator(value),
-    };
-    signal_belief_nexus::FileFailure { workspace: workspace.clone(), file_operation: FileOperation::Cleaning, file_evidence }
+    signal_belief_nexus::FileFailure {
+        workspace: workspace.clone(),
+        file_operation: signal_belief_nexus::FileOperation::Cleaning,
+        file_evidence: evidence.into(),
+    }
 }
 
 fn module_name_from_path(path: &str) -> Option<signal_belief_nexus::ModuleName> {

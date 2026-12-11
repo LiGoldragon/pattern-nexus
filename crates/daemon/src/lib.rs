@@ -12,6 +12,7 @@ use belief_nexus_wire::meta_call;
 use nexus_serving::NexusBootstrap;
 use carried::{Carried, Unanswered};
 use emission_belief_nexus as emission;
+use emission_belief_nexus::ReportingFileFailure as _;
 use meta_signal_belief_nexus as meta;
 use signal_belief_nexus as wire;
 use std::{collections::HashMap, path::PathBuf};
@@ -253,6 +254,7 @@ mod tests {
     #[derive(Default)]
     struct FakeEffects {
         replies: VecDeque<emission::Outcome>,
+        lane_failure: Option<nexus_exchange::LaneFailure>,
         calls: Vec<emission::Emission>,
         publish_from_query: bool,
         cleanup_failures: usize,
@@ -263,6 +265,9 @@ mod tests {
             let revision = attempt.configuration_revision;
             let query = attempt.emission;
             self.calls.push(query.clone());
+            if let Some(error) = self.lane_failure.take() {
+                return emission::EmissionAnswer::LaneFailed(error);
+            }
             let response = if let Some(reply) = self.replies.pop_front() {
                 reply
             } else {
@@ -1908,6 +1913,34 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_publication_preserves_translator_evidence_for_furnish_and_recovery() {
+        let effects = FakeEffects {
+            replies: [
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+                emission::Outcome::Snapshotting(emission::Snapshotting::Snapshotted(snapshot("one", "one"))),
+            ].into(),
+            ..Default::default()
+        };
+        let memory = FakeMemory { image: Some(ready_memory()), ..Default::default() };
+        let mut daemon = Daemon::start(bootstrap(), effects, memory).unwrap();
+        register(&mut daemon);
+
+        let failure = nexus_exchange::LaneFailure::Declined(nexus_exchange::LaneFault("test lane declined".into()));
+        let expected = |file_operation| wire::Output::Refused(wire::Refusal::File(wire::FileFailure {
+            workspace: workspace(),
+            file_operation,
+            file_evidence: wire::FileEvidence::Translator(Unanswered::LaneFailed(failure.clone()).diagnostic()),
+        }));
+        daemon.effects.lane_failure = Some(failure.clone());
+        assert_eq!(
+            daemon.handle(PublicCall { caller: caller(), query: wire::Input::Furnish(furnish_request()) }),
+            expected(wire::FileOperation::Staging),
+        );
+        daemon.effects.lane_failure = Some(failure.clone());
+        assert_eq!(daemon.recover_pending(), vec![expected(wire::FileOperation::Inspecting)]);
+    }
+
+    #[test]
     fn publication_refusals_are_bound_to_the_requested_workspace() {
         let wrong_workspace_refusal = || emission::Outcome::Publishing(emission::Publishing::Refused(emission::PublicationRefusal {
             workspace: workspace_named("other"),
@@ -3206,7 +3239,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 wire::Output::Furnished(furnished)
             }
             emission::Publishing::Refused(refusal) if refusal.workspace == requested_workspace => {
-                wire::Output::Refused(file_refusal(refusal.workspace))
+                wire::Output::Refused(wire::Refusal::File(refusal.file_failure()))
             }
             _ => wire::Output::Refused(wire::Refusal::NotReady),
         }
@@ -3388,7 +3421,7 @@ impl<E: EmissionPort, M: MemoryStore> Daemon<E, M> {
                 }
             }
             emission::Inspecting::Refused(refusal) if refusal.workspace == *workspace => {
-                Some(wire::Output::Refused(file_refusal(refusal.workspace)))
+                Some(wire::Output::Refused(wire::Refusal::File(refusal.file_failure())))
             }
             _ => Some(wire::Output::Refused(wire::Refusal::NotReady)),
         }

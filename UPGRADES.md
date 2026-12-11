@@ -1,5 +1,12 @@
 # Upgrades
 
+## 1.4.1 to 1.4.2 — publication refusals preserve their evidence
+
+Furnish and recovery now report the failed file operation and the evidence
+the translator supplied. A lane failure remains a translator diagnostic; it
+is no longer reported as a filesystem permission denial. The public wire and
+Matrix format are unchanged.
+
 ## 1.4.0 to 1.4.1 — the emission contract is an Emission root
 
 `crates/emission/emission.ethos` is an `Emission` root, no longer a `Signal`
