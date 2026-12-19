@@ -53,12 +53,9 @@ and the text budget. Each CLI takes its datom alone: its place is the one
 matrix-engine store whose records `crates/daemon/ethos/matrix.ethos` declares:
 each registered source, each workspace, and the Nexus's own state.
 
-Under systemd, run `belief-pair` with `Type=notify` and `NotifyAccess=all`:
-the Nexus is a child of the launcher and sends `READY=1` to
-`NOTIFY_SOCKET` only after its public and meta sockets are listening. Order
-dependent clients after the service. A socket file appearing by itself is not
-a readiness signal, and this notification does not cover the translator's
-own sockets.
+The Nexus takes its startup inputs from its deployment file and the framed
+bootstrap. The daemon does not read a service manager's notification address
+from the environment or announce readiness to it.
 
 Text calls are owned by `Owner.Login(UserId)`, so separate CLI processes of the
 same login share repositories and workspaces. An authenticated direct signal

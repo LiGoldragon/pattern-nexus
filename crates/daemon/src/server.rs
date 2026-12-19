@@ -459,40 +459,14 @@ impl Following for RepositoryWatch {
     }
 }
 
-/// The service manager's readiness notification, when it supplied an address.
-struct SystemdReadiness;
-
-trait ReadinessAnnouncing {
-    fn announce_ready() -> std::io::Result<()>;
-}
-
-impl ReadinessAnnouncing for SystemdReadiness {
-    fn announce_ready() -> std::io::Result<()> {
-        use std::os::linux::net::SocketAddrExt;
-        use std::os::unix::net::{SocketAddr, UnixDatagram};
-        use std::path::Path;
-
-        let Some(target) = std::env::var_os("NOTIFY_SOCKET") else {
-            return Ok(());
-        };
-        let address = match target.as_encoded_bytes().strip_prefix(b"@") {
-            Some(name) => SocketAddr::from_abstract_name(name),
-            None => SocketAddr::from_pathname(Path::new(&target)),
-        }?;
-        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
-        Ok(())
-    }
-}
-
 /// A Nexus bootstrap, with the deployment its place starts with, that can be run.
 pub trait NexusRunning {
     /// Starts the Nexus its bootstrap names and serves it until a listener fails
     /// for good: the state is restored first, from the memory file in the
     /// prepared place, or, where that holds nothing yet, the deployment is
-    /// applied and stored; then both sockets listen, and the service manager
-    /// can be notified. Each socket is accepted on a thread of its own and
-    /// every connection served on the runtime; the watch on the registered
-    /// repositories waits on a thread of its own.
+    /// applied and stored; then both sockets are bound; each socket is accepted on a
+    /// thread of its own and every connection served on the runtime, and the
+    /// watch on the registered repositories waits on a thread of its own.
     fn run(self) -> Result<(), Box<dyn std::error::Error>>;
 }
 
@@ -551,9 +525,6 @@ impl<D: DeploymentSource + Clone> NexusRunning for DaemonBootstrap<D> {
             belief,
             transport: Arc::new(Transport { admission }),
         };
-        if let Err(error) = SystemdReadiness::announce_ready() {
-            eprintln!("Belief Nexus readiness notification failed: {error}");
-        }
         loop {
             let accepted = listeners
                 .accept_public(&Admitting)

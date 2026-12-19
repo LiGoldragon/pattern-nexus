@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "belief-nexus-daemon"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "belief-nexus-core",
  "belief-nexus-wire",
