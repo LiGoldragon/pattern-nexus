@@ -223,6 +223,7 @@ impl Drop for RunningNexus {
 
 #[test]
 fn the_nexus_listens_without_notifying_a_manager_named_in_its_environment() {
+    const MANAGER_NOTIFICATION_ADDRESS_KEY: &str = "NOTIFY_SOCKET";
     let directory = tempfile::tempdir().unwrap();
     let bootstrap = bootstrap(place(directory.path(), "standalone"));
     let paths = SocketPaths::from(&bootstrap.place);
@@ -230,7 +231,8 @@ fn the_nexus_listens_without_notifying_a_manager_named_in_its_environment() {
     let receiver = UnixDatagram::bind(&address).unwrap();
     let nexus = RunningNexus(start_nexus(
         &bootstrap,
-        nexus_command(&empty_deployment(directory.path())).env("NOTIFY_SOCKET", &address),
+        nexus_command(&empty_deployment(directory.path()))
+            .env(MANAGER_NOTIFICATION_ADDRESS_KEY, &address),
     ));
 
     let deadline = Instant::now() + Duration::from_secs(10);

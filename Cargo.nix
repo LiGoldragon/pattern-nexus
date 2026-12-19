@@ -182,7 +182,7 @@ rec {
       };
       "belief-nexus-daemon" = rec {
         crateName = "belief-nexus-daemon";
-        version = "1.6.2";
+        version = "1.6.3";
         edition = "2021";
         crateBin = [
           {

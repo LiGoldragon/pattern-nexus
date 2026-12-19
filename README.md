@@ -55,7 +55,10 @@ each registered source, each workspace, and the Nexus's own state.
 
 The Nexus takes its startup inputs from its deployment file and the framed
 bootstrap. The daemon does not read a service manager's notification address
-from the environment or announce readiness to it.
+from the environment or announce readiness to it. The launcher pinned on
+this branch does not announce readiness either: do not configure
+`belief-pair` as a systemd `Type=notify` service. Use `Type=exec` for process
+startup; that ordering does not signal that either socket is listening.
 
 Text calls are owned by `Owner.Login(UserId)`, so separate CLI processes of the
 same login share repositories and workspaces. An authenticated direct signal
