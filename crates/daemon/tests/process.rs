@@ -10,9 +10,13 @@ use nexus_exchange::lane::{Frame, Kind, Lane, LaneReading, LaneWriting};
 use nexus_exchange::ExchangeError;
 use nexus_querying::{ExchangeFollowing, Patience, Querying, QueryingConnection};
 use nexus_serving::{InstanceId, NexusBootstrap};
+use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
 use signal::{ByteViewable, Delivery, FrameBody, FrameWriting, Restorable, Signal, Signalizable};
 use signal_belief_nexus as wire;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::ffi::OsStr;
+use std::os::fd::AsFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -187,12 +191,17 @@ fn empty_deployment(directory: &Path) -> PathBuf {
     path
 }
 
-fn spawn_nexus(bootstrap: &NexusBootstrap, deployment: &Path) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_belief-nexus"))
+fn nexus_command(deployment: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_belief-nexus"));
+    command
         .arg(deployment)
         .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .env_remove("NOTIFY_SOCKET");
+    command
+}
+
+fn start_nexus(bootstrap: &NexusBootstrap, command: &mut Command) -> Child {
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .as_mut()
@@ -204,6 +213,113 @@ fn spawn_nexus(bootstrap: &NexusBootstrap, deployment: &Path) -> Child {
         .unwrap();
     drop(child.stdin.take());
     child
+}
+
+fn spawn_nexus(bootstrap: &NexusBootstrap, deployment: &Path) -> Child {
+    start_nexus(bootstrap, &mut nexus_command(deployment))
+}
+
+struct RunningNexus(Child);
+
+impl Drop for RunningNexus {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn call_when_public_socket_appears(receiver: UnixDatagram, notify_socket: &OsStr) {
+    let directory = tempfile::tempdir().unwrap();
+    let bootstrap = bootstrap(place(directory.path(), "readiness"));
+    let paths = SocketPaths::from(&bootstrap.place);
+    let runtime = paths.public.parent().unwrap();
+    std::fs::create_dir_all(runtime).unwrap();
+    assert!(!paths.public.exists());
+
+    let inotify = Inotify::init(InitFlags::IN_CLOEXEC | InitFlags::IN_NONBLOCK).unwrap();
+    inotify
+        .add_watch(runtime, AddWatchFlags::IN_CREATE)
+        .unwrap();
+    let readable = tokio::io::unix::AsyncFd::new(inotify.as_fd()).unwrap();
+    let _nexus = RunningNexus(start_nexus(
+        &bootstrap,
+        nexus_command(&empty_deployment(directory.path())).env("NOTIFY_SOCKET", notify_socket),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let events = readable
+                .async_io(tokio::io::Interest::READABLE, |_| {
+                    inotify.read_events().map_err(std::io::Error::from)
+                })
+                .await
+                .unwrap();
+            if events
+                .iter()
+                .any(|event| event.name.as_deref() == paths.public.file_name())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the kernel reports creation of the public socket");
+
+    // The client wakes on creation, but waits for the manager's readiness
+    // signal before connecting. Neither exchange retries the connection.
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut message = [0; 64];
+    let read = receiver.recv(&mut message).expect("the Nexus announces readiness");
+    assert_eq!(&message[..read], b"READY=1");
+    assert!(
+        matches!(
+            public(&paths.public, own_caller(), wire::Input::Resolve(Vec::new())),
+            wire::Output::Refused(wire::Refusal::NotReady),
+        ),
+        "the live public socket answers even before application configuration"
+    );
+    assert_eq!(
+        observe(&paths.meta).configuration_revision,
+        meta::ConfigurationRevision(0)
+    );
+}
+
+#[tokio::test]
+async fn the_client_wakes_on_socket_creation_and_calls_once_at_readiness() {
+    let directory = tempfile::tempdir().unwrap();
+    let notify = directory.path().join("notify.sock");
+    call_when_public_socket_appears(UnixDatagram::bind(&notify).unwrap(), notify.as_os_str()).await;
+
+    let name = format!("belief-readiness-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    call_when_public_socket_appears(
+        UnixDatagram::bind_addr(&address).unwrap(),
+        OsStr::new(&format!("@{name}")),
+    )
+    .await;
+}
+
+#[test]
+fn readiness_is_not_announced_when_the_public_socket_cannot_listen() {
+    let directory = tempfile::tempdir().unwrap();
+    let bootstrap = bootstrap(place(directory.path(), "blocked-readiness"));
+    let paths = SocketPaths::from(&bootstrap.place);
+    // A directory occupies the public socket path but leaves meta bindable.
+    std::fs::create_dir_all(&paths.public).unwrap();
+    let notify = directory.path().join("notify.sock");
+    let receiver = UnixDatagram::bind(&notify).unwrap();
+    let mut child = RunningNexus(start_nexus(
+        &bootstrap,
+        nexus_command(&empty_deployment(directory.path())).env("NOTIFY_SOCKET", &notify),
+    ));
+    assert!(!child.0.wait().unwrap().success());
+    receiver.set_nonblocking(true).unwrap();
+    let error = receiver
+        .recv(&mut [0; 64])
+        .expect_err("a failed start cannot announce readiness");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 fn wait_for(path: &Path) {
