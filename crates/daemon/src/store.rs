@@ -71,7 +71,7 @@ impl EngineRecord for Source {
     fn record_key(&self) -> RecordKey {
         match &self.source_snapshot.source_state {
             // The engine upgrades a row at its existing key. Preserve every old repository key.
-            emission_belief_nexus::SourceState::Repository(state) => RecordKey::new(state.repository.0 .0.clone()),
+            emission_belief_nexus::SourceState::RepositoryState(state) => RecordKey::new(state.repository.0 .0.clone()),
             // NUL cannot occur in a filesystem path: these two key spaces never overlap.
             emission_belief_nexus::SourceState::Directory(path) => RecordKey::new(format!("\0{}", path.0)),
         }
@@ -355,7 +355,6 @@ mod tests {
     use super::*;
     use crate::matrix::{Configuration, EventSequence, MetaPeers, OrdinaryPeers, SubscriberCapacity};
     use meta_signal_belief_nexus as meta;
-    use meta_signal_belief_nexus_1_4 as meta_1_4;
     use signal_belief_nexus as wire;
 
     impl EngineRecord for predecessor::NexusState {
@@ -382,7 +381,7 @@ mod tests {
     /// holding retired values around its Git.
     fn predecessor_state() -> predecessor::NexusState {
         predecessor::NexusState {
-            owner: wire::Owner::Login(translator::UserId(1000)),
+            owner: wire::Owner::UserId(translator::UserId(1000)),
             configuration: predecessor::Configuration {
                 configuration_revision: meta::ConfigurationRevision(19),
                 subscriber_capacity_option: Some(SubscriberCapacity(64)),
@@ -394,12 +393,12 @@ mod tests {
                     placement: wire::Placement::Skills,
                 }],
                 retention_policy: meta::RetentionPolicy::KeepPrevious(meta::PositiveInteger(2)),
-                nexus_frame_capacity_option: Some(predecessor::NexusFrameCapacity(meta_1_4::ByteLimit(8_388_608))),
-                nexus_transport_timeout_option: Some(predecessor::NexusTransportTimeout(meta_1_4::Timeout(70_000))),
+                nexus_frame_capacity_option: Some(predecessor::NexusFrameCapacity(predecessor::ByteLimit(8_388_608))),
+                nexus_transport_timeout_option: Some(predecessor::NexusTransportTimeout(predecessor::Timeout(70_000))),
                 translator_sets: predecessor::TranslatorSets(vec![
-                    meta_1_4::Set::CallTimeout(meta_1_4::Timeout(70_000)),
-                    meta_1_4::Set::GitExecutable(signal_belief_nexus_0_8::ExecutablePath(git().0)),
-                    meta_1_4::Set::NexusSocket(meta_1_4::SocketPath("/run/example/belief.sock".into())),
+                    predecessor::Set::CallTimeout(predecessor::Timeout(70_000)),
+                    predecessor::Set::GitExecutable(predecessor::ExecutablePath(git().0)),
+                    predecessor::Set::NexusSocket(predecessor::SocketPath("/run/example/belief.sock".into())),
                 ]),
             },
             cleanup_maintenance_vector: Vec::new(),
@@ -453,6 +452,68 @@ mod tests {
         let reopened = BeliefMatrix::open(&path).unwrap().load().unwrap();
         assert_eq!(reopened, Some(upgraded), "a second open finds the store already current");
     }
+    /// A real store: the Belief Nexus 1.4.5 daemon (3b8102f, on signal 13) wrote
+    /// `tests/fixtures/belief-1.4.5.matrix` as a running process, configured over its meta socket
+    /// (revision 17), with a registered repository and one furnished workspace. This build opens
+    /// it, upgrades the Nexus and source records, and keeps every value.
+    #[test]
+    fn a_store_the_real_1_4_5_daemon_wrote_is_upgraded_and_its_data_survives() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("belief.matrix");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/belief-1.4.5.matrix"), &path).unwrap();
+        let place = "/tmp/belief-proof.fc9xPs/place145";
+
+        let image = BeliefMatrix::open(&path).unwrap().load().unwrap().expect("the Nexus record");
+        assert_eq!(image.owner, wire::Owner::UserId(translator::UserId(1001)));
+        assert_eq!(image.next_event_sequence, 2);
+        assert!(image.cleanup_maintenance.is_empty());
+
+        let configuration = &image.configuration;
+        assert_eq!(configuration.configuration_revision, meta::ConfigurationRevision(17));
+        assert_eq!(configuration.subscriber_capacity_option, Some(SubscriberCapacity(2)));
+        let peer = |id: &str, process: i64| translator::PeerBinding {
+            peer_id: translator::PeerId(id.into()),
+            peer_identity: translator::PeerIdentity { user_id: translator::UserId(1001), process_id: translator::ProcessId(process) },
+        };
+        assert_eq!(configuration.ordinary_peers.0 .0, vec![peer("flow-peer", 4242)]);
+        let meta_peers = &configuration.meta_peers_option.as_ref().expect("the meta peers").0 .0;
+        assert_eq!(meta_peers.len(), 1);
+        assert_eq!(meta_peers[0].peer_id, translator::PeerId("process-test".into()));
+        assert_eq!(configuration.harness_layout_vector.len(), 2);
+        assert_eq!(configuration.harness_layout_vector[0].harness, wire::Harness::Codex);
+        assert_eq!(configuration.harness_layout_vector[1].harness, wire::Harness::Claude);
+        assert_eq!(configuration.harness_layout_vector[0].layout.settings_file.0, wire::RelativePath(".codex/config.toml".into()));
+        assert_eq!(
+            configuration.placement_default_vector,
+            vec![
+                meta::PlacementDefault { kind: wire::Kind::Spirit, placement: wire::Placement::SystemPrompt },
+                meta::PlacementDefault { kind: wire::Kind::Knowledge, placement: wire::Placement::Skills },
+            ]
+        );
+        assert_eq!(configuration.retention_policy, meta::RetentionPolicy::KeepAll);
+        // The Git of the 1.4.x translator's sets became the configuration's own.
+        assert_eq!(configuration.git_executable_option, Some(emission_belief_nexus::GitExecutable(wire::ExecutablePath("git".into()))));
+
+        let [source] = &image.sources[..] else { panic!("one source: {:?}", image.sources) };
+        let emission_belief_nexus::SourceState::RepositoryState(state) = &source.source_snapshot.source_state else {
+            panic!("a 1.4.x source is a repository")
+        };
+        assert_eq!(state.repository.0, wire::Path(format!("{place}/beliefs")));
+        assert_eq!(state.source_revision.0, "8dfbf7232cd24934fbfa68ef7adf47952ace219f");
+        let mut names: Vec<_> = source.source_snapshot.module_file_vector.iter().map(|file| file.relative_path.0.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["knowledge/witness/0.md", "spirit/core/0.md"]);
+
+        let [workspace] = &image.workspaces[..] else { panic!("one workspace") };
+        assert_eq!(workspace.furnish_request.workspace.0 .0, format!("{place}/first"));
+        assert_eq!(workspace.configuration_revision, meta::ConfigurationRevision(17));
+        assert_eq!(workspace.repository_state_vector, vec![state.clone()]);
+        assert!(workspace.furnished_workspace_option.is_some());
+
+        let reopened = BeliefMatrix::open(&path).unwrap().load().unwrap();
+        assert_eq!(reopened, Some(image), "a second open finds the store already current");
+    }
+
     #[test]
     fn upgraded_repository_keeps_its_key_when_a_directory_has_the_same_path() {
         use emission_belief_nexus::{ModuleFile, SourceSnapshot, SourceState};
@@ -486,7 +547,7 @@ mod tests {
         let [repository] = &mut image.sources[..] else { panic!("one old source") };
         assert_eq!(repository.owner, owner);
         assert_eq!(repository.source_snapshot.module_file_vector, vec![module]);
-        let SourceState::Repository(state) = &mut repository.source_snapshot.source_state else { panic!("the old source was a repository") };
+        let SourceState::RepositoryState(state) = &mut repository.source_snapshot.source_state else { panic!("the old source was a repository") };
         assert_eq!(state.repository.0, path);
         assert_eq!(state.source_revision.0, "before");
         state.source_revision = wire::SourceRevision("after".into());

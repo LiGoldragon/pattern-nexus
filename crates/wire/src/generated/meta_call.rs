@@ -60,3 +60,16 @@ impl Answerable for Input {
         }
     }
 }
+#[rustfmt::skip]
+pub const DIGEST: ::signal::ContractDigest = ::signal::Handshake::composed(
+    ::signal::ContractDigest(1351229841929571229i64),
+    &[::shared_translator::DIGEST, ::meta_signal_belief_nexus::DIGEST],
+);
+#[rustfmt::skip]
+impl ::signal::Contracted for Input {
+    const CONTRACT_DIGEST: ::signal::ContractDigest = DIGEST;
+}
+#[rustfmt::skip]
+impl ::signal::Greeting for Input {
+    const GREETING: ::signal::ContractDigest = DIGEST;
+}

@@ -6,6 +6,5 @@ use translator_serving::{BootstrapReading, TranslatorBootstrap, TranslatorServin
 /// deployment itself, at its first start.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap = TranslatorBootstrap::read_standard_input()?;
-    BeliefTranslator.serve(&bootstrap)?;
-    Ok(())
+    match BeliefTranslator::serve(BeliefTranslator, bootstrap)? {}
 }

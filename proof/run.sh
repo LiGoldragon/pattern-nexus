@@ -35,7 +35,7 @@ git -C "$repository" commit -m fixture >/dev/null
 git -C "$codex_workspace" init -b main >/dev/null
 git -C "$claude_workspace" init -b main >/dev/null
 
-"$pkg/bin/belief-pair" "{ proof «$runtime» «$state» }" >"$base/pair.log" 2>&1 &
+"$pkg/bin/belief-pair" "{ proof $runtime $state }" >"$base/pair.log" 2>&1 &
 pair_pid=$!
 for _ in $(seq 1 200); do
   kill -0 "$pair_pid" 2>/dev/null || { cat "$base/pair.log" >&2; exit 1; }
@@ -43,13 +43,13 @@ for _ in $(seq 1 200); do
   sleep 0.05
 done
 
-meta="$("$pkg/bin/belief-meta" 'Configure.{ None GenerationRetention.KeepAll }')"
+meta="$("$pkg/bin/belief-meta" 'Configure.{ None RetentionPolicy.KeepAll }')"
 [[ "$meta" == Configured.*Ready* ]]
-registered="$("$pkg/bin/belief" "Register.Repository.«$repository»")"
+registered="$("$pkg/bin/belief" "Register.Repository.$repository")"
 [[ "$registered" == Registered.* ]]
 modules='[ { Spirit core 0 } { Knowledge witness 0 } { Vision override 0 } ]'
-codex_furnished="$("$pkg/bin/belief" "Furnish.{ «$codex_workspace» Codex $modules }")"
-claude_furnished="$("$pkg/bin/belief" "Furnish.{ «$claude_workspace» Claude $modules }")"
+codex_furnished="$("$pkg/bin/belief" "Furnish.{ $codex_workspace Codex $modules }")"
+claude_furnished="$("$pkg/bin/belief" "Furnish.{ $claude_workspace Claude $modules }")"
 for result in "$codex_furnished" "$claude_furnished"; do
   [[ "$result" == Furnished.* ]]
   [[ "$result" == *'{ Spirit core 0 }'* && "$result" == *'{ Knowledge witness 0 }'* && "$result" == *'{ Vision override 0 }'* ]]

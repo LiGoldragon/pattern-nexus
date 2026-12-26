@@ -1,8 +1,7 @@
 //! Both Belief Nexus sockets speak `signal`'s exchange layer, which
 //! `nexus-exchange` frames and `nexus-serving` serves. Each greets with the
-//! digest of its own call contract's authored source.
+//! generated greeting of its own call and dependencies.
 
-use signal::Contracted;
 
 /// The authored source of the public call contract, whose digest greets the
 /// public socket.
@@ -12,24 +11,18 @@ pub const PUBLIC_CALL_ETHOS: &str = include_str!("../ethos/public-call.ethos");
 /// meta socket.
 pub const META_CALL_ETHOS: &str = include_str!("../ethos/meta-call.ethos");
 
-impl Contracted for crate::public_call::Input {
-    const CONTRACT_SOURCE: &'static str = PUBLIC_CALL_ETHOS;
-}
 
-impl Contracted for crate::meta_call::Input {
-    const CONTRACT_SOURCE: &'static str = META_CALL_ETHOS;
-}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::PlaceNaming;
+    use signal::Greeting;
 
     #[test]
     fn the_two_call_contracts_greet_with_different_digests() {
         assert_ne!(
-            crate::public_call::Input::contract_digest(),
-            crate::meta_call::Input::contract_digest()
+            crate::public_call::Input::GREETING,
+            crate::meta_call::Input::GREETING
         );
     }
 

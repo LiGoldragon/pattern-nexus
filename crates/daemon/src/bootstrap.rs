@@ -82,6 +82,6 @@ impl Validating for NexusBootstrap {
 
 impl Owning for NexusBootstrap {
     fn owner(&self) -> wire::Owner {
-        wire::Owner::Login(self.peer_identity.user_id)
+        wire::Owner::UserId(self.peer_identity.user_id)
     }
 }

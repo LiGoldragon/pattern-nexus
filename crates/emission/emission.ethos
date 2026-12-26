@@ -17,7 +17,7 @@ Emission
   Content.String
   AbsolutePath.String
   ModuleFile.{ ModuleName RelativePath Option<Placement> Content }
-  SourceState.[ Repository.RepositoryState Directory.Path ]
+  SourceState.[ RepositoryState Directory.Path ]
   SourceSnapshot.{ SourceState ⟦ ModuleFile ⟧ }
   SkillFile.{ RelativePath Content }
   WorkspaceImage.{ Harness Layout Content ⟦ SkillFile ⟧ }
@@ -60,7 +60,7 @@ Emission
                          PermissionDenied
                          Translator.Diagnostic ]
   PublicationRefusal.{ Workspace PublicationOperation PublicationEvidence }
-  Snapshotting.[ Snapshotted.SourceSnapshot Refused.SourceRefusal ]
-  Publishing.[ Published.PublicationState Refused.PublicationRefusal ]
-  Inspecting.[ Inspected.PublicationInspection Refused.PublicationRefusal ]
-  Cleaning.[ Cleaned.CleanupState Refused.FileFailure ] ]
+  Snapshotting.[ SourceSnapshot SourceRefusal ]
+  Publishing.[ PublicationState PublicationRefusal ]
+  Inspecting.[ PublicationInspection PublicationRefusal ]
+  Cleaning.[ CleanupState FileFailure ] ]

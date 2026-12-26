@@ -86,7 +86,7 @@ fn standard(tree: &Tree) -> NexusBootstrap {
 /// Writes a real store at `path` through the Matrix, and returns the image it holds.
 fn stored_image(path: &Path) -> MemoryImage {
     let image = MemoryImage {
-        owner: wire::Owner::Login(user()),
+        owner: wire::Owner::UserId(user()),
         configuration: belief_nexus_daemon::Configuration {
             configuration_revision: meta::ConfigurationRevision(0),
             subscriber_capacity_option: None,
@@ -422,7 +422,7 @@ fn a_retained_old_bootstrap_sent_as_the_first_frame_is_refused_before_any_effect
             group_id: translator::GroupId(0),
             process_id: translator::ProcessId(1),
         },
-        bootstrap_owner: previous::BootstrapOwner(wire::Owner::Login(user())),
+        bootstrap_owner: previous::BootstrapOwner(wire::Owner::UserId(user())),
     };
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&old)
         .unwrap()

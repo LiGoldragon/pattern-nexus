@@ -1146,7 +1146,7 @@ mod tests {
     }
 
     fn repository_source(path: &str) -> wire::ModuleSource {
-        wire::ModuleSource::Repository(wire::Path(path.into()))
+        wire::ModuleSource::Repository(wire::Repository(wire::Path(path.into())))
     }
 
     fn directory_source(path: &str) -> wire::ModuleSource {
@@ -1167,7 +1167,7 @@ mod tests {
         modules: Vec<(wire::ModuleName, &[u8])>,
     ) -> SourceSnapshot {
         SourceSnapshot {
-            source_state: emission::SourceState::Repository(wire::RepositoryState {
+            source_state: emission::SourceState::RepositoryState(wire::RepositoryState {
                 repository: repo(repository),
                 source_revision: wire::SourceRevision(revision.into()),
             }),
@@ -1227,7 +1227,7 @@ mod tests {
 
     fn publication_context() -> PublicationContext {
         PublicationContext {
-            owner: wire::Owner::Login(translator::UserId(1000)),
+            owner: wire::Owner::UserId(translator::UserId(1000)),
             configuration_revision: meta::ConfigurationRevision(3),
             layout: layout(),
             retention_policy: meta::RetentionPolicy::KeepAll,

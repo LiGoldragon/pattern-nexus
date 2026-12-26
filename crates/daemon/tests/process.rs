@@ -321,7 +321,7 @@ fn ready_sets(ordinary_peers: Vec<translator::PeerBinding>) -> Vec<meta::Set> {
     .flat_map(|(at, set)| {
         // The ordinary peers are admitted third, where their list once stood.
         let peers = if at == 2 { ordinary_peers.clone() } else { Vec::new() };
-        peers.into_iter().map(meta::Set::Peer).chain(std::iter::once(set))
+        peers.into_iter().map(meta::Set::PeerBinding).chain(std::iter::once(set))
     })
     .collect()
 }
@@ -364,7 +364,7 @@ fn direct_peer_child() {
     let socket = Path::new(&socket);
     let authorized = std::env::var_os("BELIEF_DIRECT_PEER_AUTHORIZED").is_some();
     if authorized {
-        let repository = wire::ModuleSource::Repository(wire::Path(std::env::var("BELIEF_DIRECT_REPOSITORY").unwrap()));
+        let repository = wire::ModuleSource::Repository(wire::Repository(wire::Path(std::env::var("BELIEF_DIRECT_REPOSITORY").unwrap())));
         let response = public(socket, caller.clone(), wire::Input::Register(repository.clone()));
         assert_eq!(response, wire::Output::Registered(repository), "configured direct Register failed");
         let workspace = PathBuf::from(std::env::var("BELIEF_DIRECT_WORKSPACE").unwrap());
@@ -522,7 +522,7 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
     let second = directory.path().join("second");
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&second).unwrap();
-    let source = wire::ModuleSource::Repository(wire::Path(repository.to_string_lossy().into_owned()));
+    let source = wire::ModuleSource::Repository(wire::Repository(wire::Path(repository.to_string_lossy().into_owned())));
     let registered = public(&paths.public, own_caller(), wire::Input::Register(source.clone()));
     assert_eq!(registered, wire::Output::Registered(source));
     let furnished = public(&paths.public, own_caller(), furnish_request(&first, wire::Harness::Codex, &[(wire::Kind::Spirit, "core")]));
@@ -551,7 +551,7 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
 
     let furnished = public(&paths.public, own_caller(), furnish_request(&second, wire::Harness::Codex, &[(wire::Kind::Spirit, "core")]));
     assert!(matches!(furnished, wire::Output::Furnished(_)), "{furnished:?}");
-    let signal::Frame::Changed(wire::Furnishing::Furnished(changed)) = frame() else { panic!("the next frame is not the furnishing") };
+    let signal::Frame::Changed(wire::Furnishing::FurnishedWorkspace(changed)) = frame() else { panic!("the next frame is not the furnishing") };
     assert_eq!(changed.workspace.0 .0, second.to_string_lossy());
 
     // A commit on the source's main is seen by the Nexus's watch, with no
@@ -560,7 +560,7 @@ fn a_subscription_streams_its_frames_and_the_state_survives_a_restart() {
     assert!(Command::new("git").arg("-C").arg(&repository).args(["commit", "-q", "-am", "rewrite core"]).status().unwrap().success());
     let source_change = (0..4)
         .find_map(|_| match frame() {
-            signal::Frame::Changed(wire::Furnishing::Changed(change)) => Some(change),
+            signal::Frame::Changed(wire::Furnishing::SourceChange(change)) => Some(change),
             _ => None,
         })
         .expect("the subscription is told the source changed");

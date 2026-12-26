@@ -1,5 +1,14 @@
 # Upgrades
 
+## 1.8.0
+
+Use both matched Signal contracts and the translated pair together. This
+release takes Ethos Zero 54, the names of Group 3, and the generated
+greetings. Settings use PeerBinding and RetentionPolicy; write a string
+bare when it needs no delimiter. The store keeps the same values and
+variant positions. The old 1.4 types are frozen in the Nexus, without
+old contract dependencies; the store format does not change.
+
 ## 1.5.0 to 1.6.0 — register a directory of working files
 
 Not deployed until the shared translator admits emissions from its paired

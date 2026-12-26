@@ -4,10 +4,10 @@
   inputs = {
     base.url = "github:LiGoldragon/build-base";
     # The generator that regenerates the committed generations for their checks:
-    # 37.0.0, which reads the rooted imports of these files and has the Matrix
+    # 54.0.0, which reads the rooted imports of these files and has the Matrix
     # root.
     ethos-zero = {
-      url = "github:LiGoldragon/ethos-zero/fef8ebab9597d9cb4c0ddd6c4a5d8d24dd488179";
+      url = "github:LiGoldragon/ethos-zero/75fa8a10689914efbead641e12c85e787e719a79";
       inputs.base.follows = "base";
     };
   };
@@ -148,7 +148,7 @@
               XDG_CONFIG_HOME = ./checks/configuration;
             } ''
               temporary="$(${pkgs.coreutils}/bin/mktemp -d)"
-              "$generator/bin/ethos-zero" "Generate.{ [ «$declaration» ] «$temporary» }"
+              "$generator/bin/ethos-zero" "Generate.{ [ $declaration ] $temporary }"
               generated="$(${pkgs.findutils}/bin/find "$temporary" -maxdepth 1 -name '*.rs' -print -quit)"
               ${pkgs.coreutils}/bin/head -c "$(${pkgs.coreutils}/bin/stat -c %s "$generated")" "$committed" > "$temporary/committed-generated.rs"
               ${pkgs.diffutils}/bin/cmp "$generated" "$temporary/committed-generated.rs"

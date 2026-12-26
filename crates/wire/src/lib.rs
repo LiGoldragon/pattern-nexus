@@ -74,11 +74,11 @@ impl Setting for meta::Set {
     fn name(&self) -> meta::SettingName {
         match self {
             meta::Set::SubscriberCapacity(_) => meta::SettingName::SubscriberCapacity,
-            meta::Set::Peer(_) | meta::Set::RemovePeer(_) => meta::SettingName::OrdinaryPeers,
+            meta::Set::PeerBinding(_) | meta::Set::RemovePeer(_) => meta::SettingName::OrdinaryPeers,
             meta::Set::MetaPeers(_) => meta::SettingName::MetaPeers,
             meta::Set::HarnessLayout(_) => meta::SettingName::HarnessLayouts,
             meta::Set::PlacementDefault(_) => meta::SettingName::PlacementDefaults,
-            meta::Set::GenerationRetention(_) => meta::SettingName::GenerationRetention,
+            meta::Set::RetentionPolicy(_) => meta::SettingName::GenerationRetention,
             meta::Set::GitExecutable(_) => meta::SettingName::GitExecutable,
         }
     }

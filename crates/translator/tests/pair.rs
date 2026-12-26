@@ -20,6 +20,10 @@ use translator_serving::{Budgeting, ValidTextBudget};
 
 const PLACE: &str = "pairtest";
 
+fn path_datom(path: &Path) -> String {
+    shared_translator::encode(&path.to_str().expect("UTF-8 fixture path").to_owned())
+}
+
 fn nexus_daemon() -> PathBuf {
     let path = PathBuf::from(
         std::env::var_os("BELIEF_NEXUS_DAEMON")
@@ -79,7 +83,7 @@ impl Tree {
     /// into Signal by the built `belief-compile-deployment`, which reads its text on standard input.
     fn deployed_nexus(&self) -> PathBuf {
         use std::io::Write as _;
-        let deployment = include_str!("../deployment.datom").replace("@git@", &git().to_string_lossy());
+        let deployment = include_str!("../deployment.datom").replace("@git@", &path_datom(&git()));
         let mut compiler = Command::new(env!("CARGO_BIN_EXE_belief-compile-deployment"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -102,7 +106,7 @@ impl Tree {
     }
 
     fn launch(&self) -> Child {
-        let place = format!("{{ {PLACE} «{}» «{}» }}", self.runtime().display(), self.state().display());
+        let place = format!("{{ {PLACE} {} {} }}", path_datom(&self.runtime()), path_datom(&self.state()));
         let child = Command::new(env!("CARGO_BIN_EXE_belief-pair"))
             .arg(place)
             .arg(self.deployed_nexus())
@@ -204,7 +208,7 @@ fn repository_fixture(repository: &Path) {
 
 fn furnish(workspace: &Path) -> String {
     std::fs::create_dir_all(workspace).unwrap();
-    format!("Furnish.{{ «{}» Codex [ {{ Spirit core 0 }} ] }}", workspace.display())
+    format!("Furnish.{{ {} Codex [ {{ Spirit core 0 }} ] }}", path_datom(workspace))
 }
 
 #[test]
@@ -213,8 +217,8 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
     let launcher = tree.launch();
 
     assert_eq!(
-        tree.meta("Configure.{ None GenerationRetention.KeepAll }"),
-        configured(meta::Set::GenerationRetention(meta::RetentionPolicy::KeepAll), 12),
+        tree.meta("Configure.{ None RetentionPolicy.KeepAll }"),
+        configured(meta::Set::RetentionPolicy(meta::RetentionPolicy::KeepAll), 12),
         "the deployment's eleven settings come first"
     );
     assert_eq!(
@@ -226,11 +230,11 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
         "a one-answer exchange prints its answer and ends"
     );
     let uid = nix::unistd::getuid().as_raw();
-    let peer = format!("Configure.{{ None Peer.{{ flow {{ {uid} {} }} }} }}", std::process::id());
+    let peer = format!("Configure.{{ None PeerBinding.{{ flow {{ {uid} {} }} }} }}", std::process::id());
     assert_eq!(
         tree.meta(&peer),
         configured(
-            meta::Set::Peer(shared_translator::PeerBinding {
+            meta::Set::PeerBinding(shared_translator::PeerBinding {
                 peer_id: shared_translator::PeerId("flow".into()),
                 peer_identity: shared_translator::PeerIdentity {
                     user_id: shared_translator::UserId(i64::from(uid)),
@@ -243,7 +247,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     let repository = tree.path().join("beliefs");
     repository_fixture(&repository);
-    let registered = tree.public(&format!("Register.Repository.«{}»", repository.display()));
+    let registered = tree.public(&format!("Register.Repository.{}", path_datom(&repository)));
     assert!(matches!(registered.as_slice(), [public::Output::Registered(_)]), "{registered:?}");
     let first = tree.path().join("first");
     let furnished = tree.public(&furnish(&first));
@@ -269,7 +273,7 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
     let second = tree.path().join("second");
     let furnished = tree.public(&furnish(&second));
     assert!(matches!(furnished.as_slice(), [public::Output::Furnished(_)]), "{furnished:?}");
-    let public::Output::Subscribed(signal::Frame::Changed(public::Furnishing::Furnished(changed))) = frame() else {
+    let public::Output::Subscribed(signal::Frame::Changed(public::Furnishing::FurnishedWorkspace(changed))) = frame() else {
         panic!("the next frame is the furnishing")
     };
     assert_eq!(changed.workspace.0 .0, second.to_string_lossy());
@@ -296,8 +300,8 @@ fn the_pair_answers_as_before_streams_its_frames_and_ends_a_refused_subscribe() 
 
     let restarted = tree.launch();
     assert_eq!(
-        tree.meta("Configure.{ None GenerationRetention.KeepAll }"),
-        configured(meta::Set::GenerationRetention(meta::RetentionPolicy::KeepAll), 15),
+        tree.meta("Configure.{ None RetentionPolicy.KeepAll }"),
+        configured(meta::Set::RetentionPolicy(meta::RetentionPolicy::KeepAll), 15),
         "a restarted pair applies none of a deployment the Nexus already holds"
     );
     let resolved = tree.public("Resolve.[ { Spirit core 0 } ]");
@@ -320,14 +324,14 @@ fn a_plain_directory_is_furnished_as_a_snapshot_until_explicitly_reregistered() 
 
     let source = public::ModuleSource::Directory(public::Path(source_path.to_string_lossy().into_owned()));
     assert_eq!(
-        tree.public(&format!("Register.Directory.«{}»", source_path.display())),
+        tree.public(&format!("Register.Directory.{}", path_datom(&source_path))),
         vec![public::Output::Registered(source.clone())],
         "the real CLI and pair transport preserve the Directory tag"
     );
 
     let furnish_directory = |workspace: &Path| {
         std::fs::create_dir_all(workspace).unwrap();
-        format!("Furnish.{{ «{}» Codex [ {{ Vision directory-witness 0 }} ] }}", workspace.display())
+        format!("Furnish.{{ {} Codex [ {{ Vision directory-witness 0 }} ] }}", path_datom(workspace))
     };
     let read_witness = |furnished: &public::FurnishedWorkspace| {
         let skill = PathBuf::from(&furnished.furnished_paths.skills_path.0)
@@ -356,7 +360,7 @@ fn a_plain_directory_is_furnished_as_a_snapshot_until_explicitly_reregistered() 
     assert!(!second_witness.contains("DIRECTORY_SECOND_WITNESS"), "{second_witness}");
 
     assert_eq!(
-        tree.public(&format!("Register.Directory.«{}»", source_path.display())),
+        tree.public(&format!("Register.Directory.{}", path_datom(&source_path))),
         vec![public::Output::Registered(source)],
         "only explicit registration refreshes a directory snapshot"
     );

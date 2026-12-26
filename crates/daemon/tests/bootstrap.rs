@@ -48,7 +48,7 @@ fn a_coherent_bootstrap_is_accepted() {
 fn the_owner_is_the_login_of_the_paired_translator() {
     assert_eq!(
         bootstrap().owner(),
-        signal_belief_nexus::Owner::Login(translator::UserId(USER))
+        signal_belief_nexus::Owner::UserId(translator::UserId(USER))
     );
 }
 

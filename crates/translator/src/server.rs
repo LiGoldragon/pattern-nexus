@@ -64,7 +64,10 @@ impl EmissionAnswering for BeliefTranslator {
     type Outcome = emission::EmissionAttemptOutcome;
 
     /// The restored attempt carries the validated settings it is done under.
-    fn emitted(&self, attempt: RestoredEmissionAttempt) -> emission::EmissionAttemptOutcome {
-        attempt.attempted()
+    fn emitted(
+        &self,
+        attempt: RestoredEmissionAttempt,
+    ) -> Result<emission::EmissionAttemptOutcome, nexus::Unobserved> {
+        Ok(attempt.attempted())
     }
 }
