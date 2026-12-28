@@ -1,6 +1,6 @@
 //! The Belief Nexus's Matrix, kept by matrix-engine in the Place's `belief.matrix`: one record
 //! per registered source, one per workspace, and the Nexus's own state, each a record of the
-//! Matrix root `ethos/matrix.ethos`. A store writes only the records that changed, in one
+//! Matrix root `logos/matrix.logos`. A store writes only the records that changed, in one
 //! atomic commit.
 
 use crate::matrix::{EventSequence, NexusState, Source, WorkspaceState};

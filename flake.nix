@@ -4,10 +4,10 @@
   inputs = {
     base.url = "github:LiGoldragon/build-base";
     # The generator that regenerates the committed generations for their checks:
-    # 54.0.0, which reads the rooted imports of these files and has the Matrix
+    # 55.0.0, which reads the rooted imports of these files and has the Matrix
     # root.
-    ethos-zero = {
-      url = "github:LiGoldragon/ethos-zero/75fa8a10689914efbead641e12c85e787e719a79";
+    logos-zero = {
+      url = "github:LiGoldragon/logos-zero/750804a0b434367d558c5fd5ab0a198effc6ccd2";
       inputs.base.follows = "base";
     };
   };
@@ -18,7 +18,7 @@
   # Cargo.toml or Cargo.lock:
   #   nix run github:LiGoldragon/build-base#crate2nix -- generate
   outputs =
-    { self, base, ethos-zero }:
+    { self, base, logos-zero }:
     let
       lib = base.inputs.nixpkgs.lib;
       cargoNix = ./Cargo.nix;
@@ -138,17 +138,17 @@
               || (type == "regular" && lib.hasSuffix ".rs" path)
               || (type == "regular" && lib.hasSuffix ".sh" path);
           };
-          # A committed generation, which begins with what ethos-zero generates
+          # A committed generation, which begins with what logos-zero generates
           # from its declaration.
           generated =
             name: declaration: committed:
             pkgs.runCommand "belief-${name}-generated" {
-              generator = ethos-zero.packages.${pkgs.stdenv.hostPlatform.system}.default;
+              generator = logos-zero.packages.${pkgs.stdenv.hostPlatform.system}.default;
               inherit declaration committed;
               XDG_CONFIG_HOME = ./checks/configuration;
             } ''
               temporary="$(${pkgs.coreutils}/bin/mktemp -d)"
-              "$generator/bin/ethos-zero" "Generate.{ [ $declaration ] $temporary }"
+              "$generator/bin/logos-zero" "Generate.{ [ $declaration ] $temporary }"
               generated="$(${pkgs.findutils}/bin/find "$temporary" -maxdepth 1 -name '*.rs' -print -quit)"
               ${pkgs.coreutils}/bin/head -c "$(${pkgs.coreutils}/bin/stat -c %s "$generated")" "$committed" > "$temporary/committed-generated.rs"
               ${pkgs.diffutils}/bin/cmp "$generated" "$temporary/committed-generated.rs"
@@ -161,11 +161,11 @@
           );
           in
           lintChecks // {
-            emission-generated = generated "emission" ./crates/emission/emission.ethos ./crates/emission/src/lib.rs;
-            public-call-generated = generated "public-call" ./crates/wire/ethos/public-call.ethos ./crates/wire/src/generated/public_call.rs;
-            meta-call-generated = generated "meta-call" ./crates/wire/ethos/meta-call.ethos ./crates/wire/src/generated/meta_call.rs;
-            translator-generated = generated "translator" ./crates/translator/ethos/translator.ethos ./crates/translator/src/generated/translator.rs;
-            matrix-generated = generated "matrix" ./crates/daemon/ethos/matrix.ethos ./crates/daemon/src/matrix.rs;
+            emission-generated = generated "emission" ./crates/emission/emission.logos ./crates/emission/src/lib.rs;
+            public-call-generated = generated "public-call" ./crates/wire/logos/public-call.logos ./crates/wire/src/generated/public_call.rs;
+            meta-call-generated = generated "meta-call" ./crates/wire/logos/meta-call.logos ./crates/wire/src/generated/meta_call.rs;
+            translator-generated = generated "translator" ./crates/translator/logos/translator.logos ./crates/translator/src/generated/translator.rs;
+            matrix-generated = generated "matrix" ./crates/daemon/logos/matrix.logos ./crates/daemon/src/matrix.rs;
             # `fn main()` is the only production free function, and every
             # production method lives in a trait.
             no-free-functions = pkgs.runCommand "belief-nexus-no-free-functions" { src = lawSource; } (

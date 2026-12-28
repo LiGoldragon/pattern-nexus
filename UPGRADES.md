@@ -1,5 +1,14 @@
 # Upgrades
 
+## 1.9.0
+
+The language Ethos is named Logos. The generations are checked with
+Logos Zero 55.0.0 (`750804a`); every `*.ethos` declaration is now `*.logos`,
+and each `ethos/` directory `logos/`. Breaking in Rust: in
+`belief_nexus_wire::exchange`, `PUBLIC_CALL_ETHOS` is `PUBLIC_CALL_LOGOS`
+and `META_CALL_ETHOS` is `META_CALL_LOGOS`. No generated Rust, archive,
+greeting, digest or store format changes.
+
 ## 1.8.0
 
 Use both matched Signal contracts and the translated pair together. This

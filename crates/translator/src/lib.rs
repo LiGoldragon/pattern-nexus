@@ -5,8 +5,8 @@
 //! compiles a deployment's text into the Signal file the Nexus reads at its
 //! first start (`belief-compile-deployment`). The translator keeps nothing.
 //!
-//! The kinds declared in `ethos/translator.ethos` are generated into
-//! `src/generated/translator.rs` by ethos-zero; the flake's check refuses a
+//! The kinds declared in `logos/translator.logos` are generated into
+//! `src/generated/translator.rs` by logos-zero; the flake's check refuses a
 //! committed generation that differs from what the source generates.
 
 pub mod emission;

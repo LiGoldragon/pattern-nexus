@@ -6,7 +6,7 @@
 //! The query of every exchange is a Call with its Caller: `public_call::Input`
 //! on the public socket and `meta_call::Input` on the meta socket, each
 //! greeting with the digest of its own authored source. The kinds declared in
-//! `ethos/` are generated into `src/generated/` by ethos-zero; the flake's
+//! `logos/` are generated into `src/generated/` by logos-zero; the flake's
 //! check refuses a committed generation that differs from what the source
 //! generates.
 

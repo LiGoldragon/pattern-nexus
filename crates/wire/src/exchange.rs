@@ -5,11 +5,11 @@
 
 /// The authored source of the public call contract, whose digest greets the
 /// public socket.
-pub const PUBLIC_CALL_ETHOS: &str = include_str!("../ethos/public-call.ethos");
+pub const PUBLIC_CALL_LOGOS: &str = include_str!("../logos/public-call.logos");
 
 /// The authored source of the meta call contract, whose digest greets the
 /// meta socket.
-pub const META_CALL_ETHOS: &str = include_str!("../ethos/meta-call.ethos");
+pub const META_CALL_LOGOS: &str = include_str!("../logos/meta-call.logos");
 
 
 

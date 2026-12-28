@@ -50,7 +50,7 @@ and the text budget. Each CLI takes its datom alone: its place is the one
 `{ <place-name> }`, resolved under `$XDG_RUNTIME_DIR/nexus/`. Socket names are
 `belief.sock`, `belief-meta.sock`, `belief-translator.sock`, and
 `belief-meta-translator.sock`. The Matrix is `belief.matrix` under State, a
-matrix-engine store whose records `crates/daemon/ethos/matrix.ethos` declares:
+matrix-engine store whose records `crates/daemon/logos/matrix.logos` declares:
 each registered source, each workspace, and the Nexus's own state.
 
 The Nexus takes its startup inputs from its deployment file and the framed
@@ -73,10 +73,10 @@ Matrix that exists holds the configuration, and the deployment is not applied
 to it. The translator keeps nothing: the Git executable, the one setting it
 runs by, reaches it inside each emission attempt.
 
-`emission.ethos` is the Nexus-to-translator effect contract, an `Emission`
+`emission.logos` is the Nexus-to-translator effect contract, an `Emission`
 root: four emissions (Snapshot, Publish, InspectPublication, Clean), each
 paired with its own outcome, what was done or the emission's own refusal.
-Ethos Zero generates `Emission`, `Outcome` and `Emittable` from it; the
+Logos Zero generates `Emission`, `Outcome` and `Emittable` from it; the
 translator does each emission in its own `Emittable` (`FileEmission`), and the
 Nexus carries each one over the emission lane (`crates/daemon/src/carried.rs`),
 keeping an observed outcome separate from a failed exchange. An ordinary
