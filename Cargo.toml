@@ -13,20 +13,20 @@ edition = "2021"
 rust-version = "1.89"
 
 [workspace.dependencies]
-signal-belief-nexus = { git = "https://github.com/LiGoldragon/signal-belief-nexus", rev = "fd55d6a466728a7f1a62bf804f1e590131c6e091", default-features = false }
-meta-signal-belief-nexus = { git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "b1ff122b121b3f68c2d254986aec20ca7e469e1f", default-features = false }
+signal-belief-nexus = { git = "https://github.com/LiGoldragon/signal-belief-nexus", rev = "23790dd91621bfd214bbfff581e16db4f9589166", default-features = false }
+meta-signal-belief-nexus = { git = "https://github.com/LiGoldragon/meta-signal-belief-nexus", rev = "088693e90513f6c4d5013646dcbfee53528f547d", default-features = false }
 # The meta contract 1.4.0, whose Set the Nexus record of a 1.4.x Matrix holds: read only to
 # upgrade such a store on open.
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "96e32521f36ea84992d21f12369a21605502f339", default-features = false }
-nexus = { git = "https://github.com/LiGoldragon/nexus", rev = "ee666a19cf9897391101625e2974cb51cc4938f5", default-features = false }
-nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "ee666a19cf9897391101625e2974cb51cc4938f5", default-features = false }
-nexus-querying = { git = "https://github.com/LiGoldragon/nexus", rev = "ee666a19cf9897391101625e2974cb51cc4938f5", default-features = false }
-nexus-serving = { git = "https://github.com/LiGoldragon/nexus", rev = "ee666a19cf9897391101625e2974cb51cc4938f5", default-features = false }
+nexus = { git = "https://github.com/LiGoldragon/nexus", rev = "268ca5fff1772e24c367be65074f848d4f9c5206", default-features = false }
+nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "268ca5fff1772e24c367be65074f848d4f9c5206", default-features = false }
+nexus-querying = { git = "https://github.com/LiGoldragon/nexus", rev = "268ca5fff1772e24c367be65074f848d4f9c5206", default-features = false }
+nexus-serving = { git = "https://github.com/LiGoldragon/nexus", rev = "268ca5fff1772e24c367be65074f848d4f9c5206", default-features = false }
 matrix-engine = { git = "https://github.com/LiGoldragon/matrix-engine", rev = "5cae50a1ac58df32f19d6a9c846735ddef72321a" }
 kameo = "0.22"
 tokio = { version = "1.53", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 shared-translator = { package = "translator", git = "https://github.com/LiGoldragon/translator", rev = "a14353a7a592263e852d9ad4f0af588da82e9b62", default-features = false, features = ["unix"] }
 translator = { git = "https://github.com/LiGoldragon/translator", rev = "a14353a7a592263e852d9ad4f0af588da82e9b62", default-features = false, features = ["unix"] }
-translator-client = { git = "https://github.com/LiGoldragon/translator", rev = "b12f2e732ad79e92bcd8b08c7f794869d2b6557d", default-features = false }
-translator-serving = { git = "https://github.com/LiGoldragon/translator", rev = "b12f2e732ad79e92bcd8b08c7f794869d2b6557d", default-features = false }
+translator-client = { git = "https://github.com/LiGoldragon/translator", rev = "62dc649ef128e337daa9808d0ef33bba148018ad", default-features = false }
+translator-serving = { git = "https://github.com/LiGoldragon/translator", rev = "62dc649ef128e337daa9808d0ef33bba148018ad", default-features = false }
